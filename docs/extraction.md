@@ -40,6 +40,17 @@ normal extraction. It exits after that run and never lists or downloads public D
 dumps. Missing inputs, malformed or unsupported manifests, path escapes, and checksum
 mismatches stop the run before parsing or publication.
 
+Completion is scoped to the types the run extracted. A one-shot manifest extracts only its
+own data type, so its `extraction_complete` goes only to that type's exchange. Exchanges for
+the other types are not published to, so they do not need bound queues and cannot fail the
+run. The selected type's exchange must have a bound queue: if it has none, the broker returns
+the message as unroutable, the run reports failure, and the process exits 1. This fails
+closed rather than acknowledging a completion that no consumer received. A full periodic or
+initial run extracts all four types and still broadcasts `extraction_complete` to all four.
+The scope is deliberate. Consumers of a type start a stale-row purge when that type's
+completion lands, so broadcasting to an unextracted type would purge rows the run never
+refreshed.
+
 The default invocation does not select this seam: it still discovers the latest complete
 monthly set (artists, labels, masters, releases, and the published checksum file), performs
 HTTP acquisition, and enters the normal periodic-check loop. The canonical tiny manifest

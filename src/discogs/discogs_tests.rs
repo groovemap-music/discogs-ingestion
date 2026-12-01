@@ -384,3 +384,124 @@ async fn test_message_normalizer_hash_is_deterministic() {
     assert_eq!(a.sha256, b.sha256);
     assert!(!a.sha256.is_empty());
 }
+
+// ── extraction_complete scope for one-shot and partial runs ─────────────────
+
+const ARTISTS_FILE: &str = "discogs_20260101_artists.xml.gz";
+const LABELS_FILE: &str = "discogs_20260101_labels.xml.gz";
+const MASTERS_FILE: &str = "discogs_20260101_masters.xml.gz";
+const RELEASES_FILE: &str = "discogs_20260101_releases.xml.gz";
+
+#[test]
+fn extracted_data_types_follows_canonical_order_and_selection() {
+    let selected = vec![RELEASES_FILE.to_string(), ARTISTS_FILE.to_string()];
+    assert_eq!(extracted_data_types(&selected), vec![DataType::Artists, DataType::Releases]);
+}
+
+#[test]
+fn extracted_data_types_dedupes_and_ignores_unknown_files() {
+    let selected = vec![LABELS_FILE.to_string(), "README.txt".to_string(), LABELS_FILE.to_string()];
+    assert_eq!(extracted_data_types(&selected), vec![DataType::Labels]);
+}
+
+#[test]
+fn extracted_data_types_is_empty_for_no_files() {
+    assert!(extracted_data_types(&[]).is_empty());
+}
+
+/// A marker whose listed files are already processed. `process_discogs_data` then takes the
+/// all-files-complete path, which is the path that broadcasts `extraction_complete`, so the
+/// test needs no XML parsing and no live broker.
+fn marker_with_completed_files(files: &[&str]) -> StateMarker {
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_processing(files.len());
+    for file in files {
+        marker.start_file_processing(file);
+        marker.complete_file_processing(file, 1);
+    }
+    marker
+}
+
+/// Run `process_discogs_data` over `files` with a mocked source and publisher. `send` is the
+/// result the publisher returns for `extraction_complete`, and `expected` is the exact set of
+/// exchanges it must be sent to.
+async fn run_completion_broadcast(files: &[&str], send: std::result::Result<(), &'static str>, expected: Vec<DataType>) -> Result<bool> {
+    let discogs_root = tempfile::TempDir::new().unwrap();
+    let names: Vec<String> = files.iter().map(|file| file.to_string()).collect();
+    let mut marker = marker_with_completed_files(files);
+    marker.save(&StateMarker::file_path(discogs_root.path(), "20260101")).await.unwrap();
+
+    let slot: Arc<std::sync::Mutex<Option<StateMarker>>> = Arc::default();
+    let listed: Vec<crate::types::S3FileInfo> = names.iter().map(|name| crate::types::S3FileInfo { name: name.clone(), size: 1 }).collect();
+    let mut source = downloader::MockDataSource::new();
+    source.expect_list_s3_files().returning(move || Ok(listed.clone()));
+    source.expect_get_latest_monthly_files().returning(|files| Ok(files.to_vec()));
+    let slot_set = slot.clone();
+    source.expect_set_state_marker().returning(move |state_marker, _path| {
+        *slot_set.lock().unwrap() = Some(state_marker);
+    });
+    source.expect_download_discogs_data().returning(move || Ok(names.clone()));
+    let slot_take = slot.clone();
+    source.expect_take_state_marker().returning(move || slot_take.lock().unwrap().take());
+
+    let mut publisher = crate::message_queue::MockMessagePublisher::new();
+    publisher
+        .expect_send_extraction_complete()
+        .withf(move |_version, _started_at, _counts, data_types| data_types == expected.as_slice())
+        .times(1)
+        .returning(move |_, _, _, _| send.map_err(anyhow::Error::msg));
+    publisher.expect_close().returning(|| Ok(()));
+    let publisher: Arc<dyn crate::message_queue::MessagePublisher> = Arc::new(publisher);
+
+    let mut factory = crate::runtime::MockMessageQueueFactory::new();
+    factory.expect_create().returning(move |_, _| Ok(publisher.clone()));
+
+    let config = Arc::new(ExtractorConfig { discogs_root: discogs_root.path().to_path_buf(), ..Default::default() });
+    process_discogs_data(
+        config,
+        Arc::new(RwLock::new(ExtractorState::default())),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+        false,
+        &mut source,
+        Arc::new(factory),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn partial_run_broadcasts_extraction_complete_only_to_selected_types() {
+    // Only releases was extracted, so only the releases exchange gets the signal. Labels and
+    // masters never appear in the expectation, so any publish to them fails the mock.
+    let success = run_completion_broadcast(&[RELEASES_FILE], Ok(()), vec![DataType::Releases]).await.unwrap();
+    assert!(success, "a partial run whose selected exchanges all accept the signal completes");
+}
+
+#[tokio::test]
+async fn unbound_unselected_type_does_not_fail_partial_run() {
+    // Labels has no bound queue in this environment, but the run does not extract labels, so
+    // it is never published to. The run must still complete.
+    let success = run_completion_broadcast(&[ARTISTS_FILE, RELEASES_FILE], Ok(()), vec![DataType::Artists, DataType::Releases])
+        .await
+        .unwrap();
+    assert!(success);
+}
+
+#[tokio::test]
+async fn unbound_selected_type_still_fails_the_run() {
+    // Releases is selected but its exchange has no bound queue: the broker's mandatory return
+    // surfaces as a send error, the run reports failure, and the one-shot exits 1.
+    let success = run_completion_broadcast(&[RELEASES_FILE], Err("releases exchange returned as unroutable"), vec![DataType::Releases])
+        .await
+        .unwrap();
+    assert!(!success);
+    assert!(crate::runtime::initial_run_outcome(success, false, "Discogs local manifest").is_err());
+}
+
+#[tokio::test]
+async fn full_run_still_broadcasts_to_all_four_types() {
+    let all = [ARTISTS_FILE, LABELS_FILE, MASTERS_FILE, RELEASES_FILE];
+    let success = run_completion_broadcast(&all, Ok(()), DataType::discogs()).await.unwrap();
+    assert!(success);
+}
