@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 AUTOMATION_CI_REVISION = "9c0473aa7042f4cd78939d4a4e8254af879c501d"
-AUTOMATION_RELEASE_REVISION = "9c0473aa7042f4cd78939d4a4e8254af879c501d"
+AUTOMATION_RELEASE_REVISION = "63ea12036e3200aaf25c4816499f921ceeb76ffb"
 
 
 def require(condition: bool, message: str) -> None:
@@ -96,6 +96,10 @@ require("RUST_EXTRACTOR_CONFIG" not in dockerfile, "unused legacy extractor conf
 release_workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 require("repository-name: discogs-ingestion" in release_workflow, "release workflow must use the repository identity")
 require("publish-image: true" in release_workflow, "release workflow must publish the repository-named image")
+require(
+    re.search(r"(?m)^      platforms: linux/amd64,linux/arm64$", release_workflow) is not None,
+    "release workflow must publish the linux/amd64 and linux/arm64 image index",
+)
 
 polite_http = (ROOT / "src" / "polite_http.rs").read_text(encoding="utf-8")
 require("groovemap-discogs-ingestion/" in polite_http, "default User-Agent must identify GrooveMap catalog ingestion")
