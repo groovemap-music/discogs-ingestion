@@ -157,17 +157,25 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Err(e) => {
-            error!("❌ discogs-ingestion failed: {}", e);
-            // Sleep before exiting so docker-compose's `restart: on-failure`
-            // policy can't flap us through a rate-limit window. The polite
-            // client already absorbs single Retry-After cooldowns up to 2h;
-            // this cooldown is a backstop for the residual case where the
-            // failure cause is something the client can't retry past
-            // (cap exceeded, network error, etc.).
-            apply_failure_cooldown(std::env::var("FAILURE_COOLDOWN_SECS").ok().as_deref()).await;
+            report_extraction_failure(&e, std::env::var("FAILURE_COOLDOWN_SECS").ok().as_deref()).await;
             std::process::exit(1);
         }
     }
+}
+
+/// Log a failed extraction run, then sleep the failure cooldown before the caller exits.
+///
+/// These events are emitted from the binary crate (`discogs_ingestion`), so they only reach
+/// the log output when [`build_tracing_filter`] enables that target.
+async fn report_extraction_failure(err: &anyhow::Error, cooldown_env: Option<&str>) {
+    error!("❌ discogs-ingestion failed: {}", err);
+    // Sleep before exiting so docker-compose's `restart: on-failure`
+    // policy can't flap us through a rate-limit window. The polite
+    // client already absorbs single Retry-After cooldowns up to 2h;
+    // this cooldown is a backstop for the residual case where the
+    // failure cause is something the client can't retry past
+    // (cap exceeded, network error, etc.).
+    apply_failure_cooldown(cooldown_env).await;
 }
 
 /// Default cooldown applied before the extractor exits with a non-zero status.
@@ -239,6 +247,10 @@ fn setup_shutdown_handler() -> Arc<tokio::sync::Notify> {
     shutdown
 }
 
+/// Tracing target of this binary's own events (its crate name, `discogs-ingestion` with `-` as `_`).
+/// Library modules log under `extractor::…`; `main.rs` logs under this target.
+const BINARY_TARGET: &str = "discogs_ingestion";
+
 /// Build tracing filter string from Python-style log level
 fn build_tracing_filter(log_level: &str) -> String {
     let rust_level = match log_level.to_uppercase().as_str() {
@@ -250,7 +262,7 @@ fn build_tracing_filter(log_level: &str) -> String {
         _ => "info",
     };
     let lapin_level = if rust_level == "debug" { "info" } else { "warn" };
-    format!("extractor={},lapin={}", rust_level, lapin_level)
+    format!("extractor={0},{BINARY_TARGET}={0},lapin={1}", rust_level, lapin_level)
 }
 
 #[cfg(test)]
