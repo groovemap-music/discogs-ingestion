@@ -3,7 +3,7 @@ gitleaks = "8.30.1"
 just = "1.57.0"
 python = "3.14.7"
 sccache = "0.17.0"
-uv = "0.12.5"
+uv = "0.13.7"
 
 # Route rustc through sccache wherever mise is active (local shells, `mise exec`, CI via
 # jdx/mise-action). Deliberately NOT in .cargo/config.toml: a committed `rustc-wrapper`
