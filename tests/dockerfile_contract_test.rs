@@ -5,6 +5,11 @@ fn runtime_image_uses_repository_identity_and_safe_boundaries() {
     assert!(dockerfile.contains("github.com/groovemap-music/discogs-ingestion"));
     assert!(dockerfile.contains("org.opencontainers.image.licenses=\"MIT\""));
     assert_eq!(dockerfile.matches("cargo build --release --locked").count(), 2);
+    // Each platform of the release index compiles natively, so nothing may assume x86-64.
+    assert!(dockerfile.contains("TARGETARCH:-$(dpkg --print-architecture)"));
+    assert!(!dockerfile.contains("TARGETARCH:-amd64"));
+    assert!(!dockerfile.contains("--target "));
+    assert!(!dockerfile.contains("--platform="));
     assert!(dockerfile.contains("USER ${UID}:${GID}"));
     assert!(dockerfile.contains("CMD [\"curl\", \"-f\", \"http://localhost:8000/health\"]"));
     assert!(dockerfile.contains("COPY contracts/extractor-smoke /usr/share/discogs-ingestion/contracts/extractor-smoke"));

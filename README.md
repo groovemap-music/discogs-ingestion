@@ -110,6 +110,10 @@ Use `just contract` after changing `contracts/catalog-events/definitions/discogs
 `just image` builds `discogs-ingestion:local`; `just release-dry-run` prepares local
 release evidence without publishing, tagging, or pushing.
 
+A tag release publishes one multi-platform image index for `linux/amd64` and `linux/arm64`.
+Each platform compiles on a native runner, so the Dockerfile uses no cross toolchain or
+`--target` triple. Deployments pin the index digest and each host pulls its own platform.
+
 `just image` is not part of `just check` — the reusable CI already builds the image on
 every push. Run `just image` yourself whenever you touch a compile-time `include_str!`
 (e.g. a vendored vocabulary under `contracts/catalog-events/vocab`) or anything
