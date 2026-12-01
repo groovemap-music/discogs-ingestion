@@ -215,7 +215,7 @@ pub async fn process_discogs_data(
             let mut sent = false;
             match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
                 Ok(mq) => {
-                    match mq.send_extraction_complete(&version, processing_started_at, record_counts, &DataType::discogs()).await {
+                    match mq.send_extraction_complete(&version, processing_started_at, record_counts, &extracted_data_types(&data_files)).await {
                         Ok(_) => sent = true,
                         Err(e) => error!("❌ Failed to send extraction_complete message: {}", e),
                     }
@@ -383,7 +383,9 @@ pub async fn process_discogs_data(
             // Send extraction_complete to all consumer queues
             match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
                 Ok(mq) => {
-                    if let Err(e) = mq.send_extraction_complete(&version, processing_started_at, record_counts, &DataType::discogs()).await {
+                    if let Err(e) =
+                        mq.send_extraction_complete(&version, processing_started_at, record_counts, &extracted_data_types(&data_files)).await
+                    {
                         error!("❌ Failed to send extraction_complete message: {}", e);
                         success = false;
                     }
@@ -731,6 +733,18 @@ pub async fn message_normalizer(mut receiver: mpsc::Receiver<DataMessage>, sende
         }
     }
     Ok(())
+}
+
+/// The Discogs data types a run extracted, in canonical order, for the `extraction_complete`
+/// broadcast.
+///
+/// Only these exchanges receive the signal. A consumer starts its stale-row purge for a type
+/// when that type's `extraction_complete` lands, so broadcasting to a type this run never
+/// touched would purge rows it did not refresh. A full run lists all four types and still
+/// broadcasts to all four.
+pub(crate) fn extracted_data_types(data_files: &[String]) -> Vec<DataType> {
+    let extracted: Vec<DataType> = data_files.iter().filter_map(|file| extract_data_type(file)).collect();
+    DataType::discogs().into_iter().filter(|data_type| extracted.contains(data_type)).collect()
 }
 
 /// Extract a Discogs data type from its dump filename.
