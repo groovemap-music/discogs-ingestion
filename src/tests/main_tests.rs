@@ -123,6 +123,27 @@ async fn test_failed_initial_run_emits_error_event_through_filter() {
     assert!(sleep.contains("ERROR"), "cooldown event not at ERROR: {sleep}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn test_failure_event_logs_the_root_cause_not_only_the_outer_context() {
+    // Regression (gm-discogs-ingestion-za3): the event printed only the outermost anyhow context,
+    // so an unwritable data volume surfaced as a bare "Failed to download Discogs data" with the
+    // actual "Permission denied" cause dropped. The whole chain must reach the log.
+    let capture = LogCapture::default();
+    let subscriber = main_filtered_subscriber("INFO", &capture);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let err = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        .context("Failed to stage local manifest input: discogs_20000101_releases.xml.gz")
+        .context("Failed to download Discogs data");
+    report_extraction_failure(&err, Some("0")).await;
+
+    let out = capture.text();
+    let failed = out.lines().find(|l| l.contains("discogs-ingestion failed")).unwrap_or_else(|| panic!("no failure event logged: {out}"));
+    assert!(failed.contains("Failed to download Discogs data"), "outer context missing: {failed}");
+    assert!(failed.contains("Failed to stage local manifest input"), "middle context missing: {failed}");
+    assert!(failed.contains("permission denied"), "root cause missing: {failed}");
+}
+
 #[tokio::test]
 async fn test_setup_shutdown_handler() {
     let shutdown = setup_shutdown_handler();
