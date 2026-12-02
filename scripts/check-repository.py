@@ -13,7 +13,7 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 AUTOMATION_CI_REVISION = "9c0473aa7042f4cd78939d4a4e8254af879c501d"
-AUTOMATION_RELEASE_REVISION = "63ea12036e3200aaf25c4816499f921ceeb76ffb"
+AUTOMATION_RELEASE_REVISION = "d55ef787d397054b781473162aa6d475a9f376d9"
 
 
 def require(condition: bool, message: str) -> None:
