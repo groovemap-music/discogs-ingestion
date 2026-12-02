@@ -3,6 +3,16 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.4.3 (2026-12-02)
+
+### Release notes
+
+Extraction failures now log the full cause chain, for example a permission error while staging data, instead of a bare "Failed to download Discogs data". The extractor's behaviour is otherwise unchanged from v0.4.2.
+
+### Fix
+
+- **logging**: log the full error chain of a failed extraction
+
 ## v0.4.2 (2026-12-01)
 
 ### Release notes
