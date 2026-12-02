@@ -3,6 +3,18 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.4.2 (2026-12-01)
+
+### Release notes
+
+This release publishes the container image as a linux/amd64 and linux/arm64 image index, and the image's provenance attestation covers that index. Operators should pin the image index digest rather than a per-platform digest, so that each host pulls the image built for its own architecture.
+
+### Fix
+
+- **discogs**: scope extraction_complete to types the run extracted
+- **logging**: include the binary crate in the log filter
+- **release**: keep breaking changes below 1.0 with major_version_zero
+
 ## v0.4.1 (2026-11-06)
 
 ### Release notes
