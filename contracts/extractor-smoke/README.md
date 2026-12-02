@@ -26,3 +26,38 @@ The timestamp is the only nondeterministic field in this single-file contract.
 JSON object member order is not significant; event order and array order are.
 The expected events otherwise pin the producer's normalized payload, content
 hash, completion signal, and catalog-event schema version.
+
+## Running the four types as one dump
+
+`v1/manifest.json` and its releases input are a single-file contract and stay
+byte-identical, because released-fixture and media smokes pin them. A single-file run
+completes only the type it extracted (a stale-row purge starts on a type's
+`extraction_complete`, so signalling an unextracted type would purge rows nothing
+refreshed). A releases-only fixture therefore can never finish a whole import, and a gate
+that requires all four types recorded for one version has nothing to wait on.
+
+So the directory also holds a one-record synthetic input per remaining type, all with the
+dump stamp `20000101`, each with its own single-file manifest and expected stream in the
+same contract shape:
+
+| type | manifest | input | expected events | exchange |
+|---|---|---|---|---|
+| artists | `v1/manifest-artists.json` | `v1/discogs_20000101_artists.xml.gz` | `v1/expected-events-artists.ndjson` | `groovemap-discogs-artists` |
+| labels | `v1/manifest-labels.json` | `v1/discogs_20000101_labels.xml.gz` | `v1/expected-events-labels.ndjson` | `groovemap-discogs-labels` |
+| masters | `v1/manifest-masters.json` | `v1/discogs_20000101_masters.xml.gz` | `v1/expected-events-masters.ndjson` | `groovemap-discogs-masters` |
+| releases | `v1/manifest.json` | `v1/discogs_20000101_releases.xml.gz` | `v1/expected-events.ndjson` | `groovemap-discogs-releases` |
+
+Run all four as one dump, against one shared data directory as deployment does, with four `LOCAL_MANIFEST` (or `--local-manifest`) runs, one per
+manifest, in any order. Each run publishes its type's `data` and `file_complete` events
+and then one `extraction_complete` for that type's exchange only, all carrying version
+`20000101`. Together that is exactly one completion per type. This needs no new extractor
+mode: the existing single-file local-manifest path is used unchanged, and every
+type's exchange must have a bound queue while its run executes.
+`tests/extractor_smoke_fixture_test.rs` runs all four through the production path and
+asserts the four completions.
+
+The artist, label and master records carry no cross references and the contract needs
+none, so they are independent of the release record. All four files are packaged in the
+image under `/usr/share/discogs-ingestion/contracts/extractor-smoke/v1/`.
+
+Compare each stream with the normalizer described above.

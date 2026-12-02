@@ -103,6 +103,23 @@ pub async fn process_discogs_data(
     // Check what to do based on state marker
     let decision = state_marker.should_process();
 
+    // A completed marker only covers the files it processed. When this run brings a file of
+    // the same version that the marker has not completed (one-shot manifest runs for the four
+    // types share one data directory and one version), reopen the marker and process just that
+    // file instead of skipping the whole version. A true re-run of processed files still skips.
+    let decision = if decision == ProcessingDecision::Skip {
+        let candidates: Vec<String> = latest_files.iter().map(|f| f.name.clone()).filter(|name| !name.contains("CHECKSUM")).collect();
+        if state_marker.has_unprocessed_file(&candidates) {
+            info!("🔄 Version {} is complete for its earlier files but has unprocessed input, will process it", version);
+            state_marker.reopen_for_new_files();
+            ProcessingDecision::Continue
+        } else {
+            decision
+        }
+    } else {
+        decision
+    };
+
     match decision {
         ProcessingDecision::Skip => {
             info!("✅ Version {} already processed, skipping", version);

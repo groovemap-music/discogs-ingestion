@@ -9,6 +9,10 @@ Conventional Commits.
 
 Extraction failures now log the full cause chain, for example a permission error while staging data, instead of a bare "Failed to download Discogs data". The extractor's behaviour is otherwise unchanged from v0.4.2.
 
+The packaged extractor-smoke fixture is now a complete, tiny four-type dump. Beside the existing releases input it carries one-record synthetic artists, labels and masters inputs with the same dump stamp, each with its own manifest and expected event stream, so four `--local-manifest` runs finish one whole dump and signal `extraction_complete` once per type. The v1 releases manifest and input are unchanged.
+
+Building it also exposed a real bug: the version's state marker lives in the shared data directory, so once the first run completed version `20000101`, every later run saw the version as already processed and skipped its own input without publishing or signalling completion. A completed marker now only skips a version when every input file offered has already been processed. A run that brings a file the version has not processed reopens the marker and processes just that file, and a true re-run of an already processed file still skips.
+
 ### Fix
 
 - **logging**: log the full error chain of a failed extraction
