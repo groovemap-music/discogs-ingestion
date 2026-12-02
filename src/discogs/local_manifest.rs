@@ -129,9 +129,13 @@ impl LocalManifestSource {
         }
 
         let temporary = self.output_directory.join(format!(".{}.local-manifest.tmp", self.file_name));
-        fs::copy(&self.source_path, &temporary)
-            .await
-            .with_context(|| format!("Failed to stage local manifest input: {}", self.file_name))?;
+        fs::copy(&self.source_path, &temporary).await.with_context(|| {
+            format!(
+                "Failed to stage local manifest input {} into {} (the data directory must be writable by the extractor user)",
+                self.file_name,
+                self.output_directory.display()
+            )
+        })?;
         let staged_checksum = sha256_file(&temporary).await?;
         if staged_checksum != self.expected_sha256 {
             let _ = fs::remove_file(&temporary).await;

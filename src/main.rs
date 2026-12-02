@@ -168,7 +168,7 @@ async fn main() -> Result<()> {
 /// These events are emitted from the binary crate (`discogs_ingestion`), so they only reach
 /// the log output when [`build_tracing_filter`] enables that target.
 async fn report_extraction_failure(err: &anyhow::Error, cooldown_env: Option<&str>) {
-    error!("❌ discogs-ingestion failed: {}", err);
+    error!("❌ discogs-ingestion failed: {:#}", err);
     // Sleep before exiting so docker-compose's `restart: on-failure`
     // policy can't flap us through a rate-limit window. The polite
     // client already absorbs single Retry-After cooldowns up to 2h;
