@@ -683,3 +683,37 @@ async fn test_repeated_saves_overwrite_the_marker_in_place() {
     assert_eq!(loaded.summary.overall_status, PhaseStatus::Completed);
     assert!(!path.with_extension("json.tmp").exists());
 }
+
+fn completed_marker_with(files: &[&str]) -> StateMarker {
+    let mut marker = StateMarker::new("20000101".to_string());
+    marker.start_processing(files.len());
+    for file in files {
+        marker.start_file_processing(file);
+        marker.complete_file_processing(file, 1);
+    }
+    marker.complete_processing();
+    marker.complete_extraction();
+    marker
+}
+
+#[test]
+fn completed_marker_flags_only_files_it_has_not_processed() {
+    let marker = completed_marker_with(&["discogs_20000101_releases.xml.gz"]);
+    assert_eq!(marker.should_process(), ProcessingDecision::Skip);
+
+    // A true re-run of an already processed file is not new work.
+    assert!(!marker.has_unprocessed_file(&["discogs_20000101_releases.xml.gz".to_string()]));
+    // An input of another type for the same version is.
+    assert!(marker.has_unprocessed_file(&["discogs_20000101_artists.xml.gz".to_string()]));
+}
+
+#[test]
+fn reopened_marker_continues_and_keeps_completed_files() {
+    let mut marker = completed_marker_with(&["discogs_20000101_releases.xml.gz"]);
+    marker.reopen_for_new_files();
+    assert_eq!(marker.should_process(), ProcessingDecision::Continue);
+    assert_eq!(
+        marker.pending_files(&["discogs_20000101_releases.xml.gz".to_string(), "discogs_20000101_artists.xml.gz".to_string()]),
+        vec!["discogs_20000101_artists.xml.gz".to_string()]
+    );
+}

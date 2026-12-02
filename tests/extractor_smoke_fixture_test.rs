@@ -153,7 +153,7 @@ struct Run {
 }
 
 /// Check the manifest's pinned hashes, then run its input through the production path.
-async fn run_manifest(manifest_name: &str, data_type: DataType) -> Run {
+async fn run_manifest(manifest_name: &str, data_type: DataType, data_dir: &Path) -> Run {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
     let contract_root = repository.join(CONTRACT_ROOT);
     let manifest_path = contract_root.join(manifest_name);
@@ -178,13 +178,12 @@ async fn run_manifest(manifest_name: &str, data_type: DataType) -> Run {
     assert_eq!(sha256(&input_path), manifest["input"]["sha256"]);
     assert_eq!(sha256(&schema_path), manifest["catalog_event_contract"]["schema_sha256"]);
 
-    let temp_dir = TempDir::new().unwrap();
     let state = Arc::new(RwLock::new(ExtractorState::default()));
     let publisher = Arc::new(CapturingPublisher::default());
     let factory = Arc::new(CapturingFactory { publisher: publisher.clone() });
-    let mut source = LocalManifestSource::from_manifest(&manifest_path, temp_dir.path().to_path_buf()).await.unwrap();
+    let mut source = LocalManifestSource::from_manifest(&manifest_path, data_dir.to_path_buf()).await.unwrap();
     let succeeded = process_discogs_data(
-        Arc::new(test_config(temp_dir.path())),
+        Arc::new(test_config(data_dir)),
         state.clone(),
         Arc::new(tokio::sync::Notify::new()),
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -196,7 +195,7 @@ async fn run_manifest(manifest_name: &str, data_type: DataType) -> Run {
     .await
     .unwrap();
     assert!(succeeded);
-    assert!(temp_dir.path().join(manifest["input"]["path"].as_str().unwrap()).is_file());
+    assert!(data_dir.join(manifest["input"]["path"].as_str().unwrap()).is_file());
 
     let progress = {
         let state = state.read().await;
@@ -223,7 +222,8 @@ async fn run_manifest(manifest_name: &str, data_type: DataType) -> Run {
 
 #[tokio::test]
 async fn versioned_tiny_dump_produces_the_pinned_rabbitmq_event_stream() {
-    let run = run_manifest("manifest.json", DataType::Releases).await;
+    let data_dir = TempDir::new().unwrap();
+    let run = run_manifest("manifest.json", DataType::Releases, data_dir.path()).await;
     assert_eq!(run.progress, 1);
     assert_eq!(&run.actual[..run.expected.len()], run.expected);
     let complete = &run.actual[run.expected.len()];
@@ -245,9 +245,12 @@ async fn four_manifest_runs_complete_every_discogs_type_exactly_once() {
         ("manifest.json", DataType::Releases),
     ];
 
+    // Deployment runs all four against one shared data volume, so share one directory: the
+    // version's state marker lives there and must not make later runs skip their own input.
+    let data_dir = TempDir::new().unwrap();
     let mut completed: Vec<(String, DataType)> = Vec::new();
     for (manifest_name, data_type) in runs {
-        let run = run_manifest(manifest_name, data_type).await;
+        let run = run_manifest(manifest_name, data_type, data_dir.path()).await;
         assert_eq!(run.progress, 1, "{manifest_name} extracts its one record");
         assert_eq!(&run.actual[..run.expected.len()], run.expected, "{manifest_name} publishes its pinned event stream");
         assert!(run.exchanges.iter().all(|exchange| *exchange == data_type), "{manifest_name} must not touch another type's exchange");
@@ -266,4 +269,33 @@ async fn four_manifest_runs_complete_every_discogs_type_exactly_once() {
     let mut types: Vec<String> = completed.iter().map(|(_, data_type)| data_type.to_string()).collect();
     types.sort();
     assert_eq!(types, ["artists", "labels", "masters", "releases"]);
+}
+
+/// A true re-run of an already processed input still skips: nothing is published again.
+#[tokio::test]
+async fn rerunning_a_processed_manifest_in_the_shared_directory_is_skipped() {
+    let data_dir = TempDir::new().unwrap();
+    for (manifest_name, data_type) in [("manifest-artists.json", DataType::Artists), ("manifest.json", DataType::Releases)] {
+        run_manifest(manifest_name, data_type, data_dir.path()).await;
+    }
+
+    let publisher = Arc::new(CapturingPublisher::default());
+    let factory = Arc::new(CapturingFactory { publisher: publisher.clone() });
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join(CONTRACT_ROOT).join("manifest.json");
+    let mut source = LocalManifestSource::from_manifest(&manifest, data_dir.path().to_path_buf()).await.unwrap();
+    let succeeded = process_discogs_data(
+        Arc::new(test_config(data_dir.path())),
+        Arc::new(RwLock::new(ExtractorState::default())),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        false,
+        &mut source,
+        factory,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(succeeded);
+    assert!(publisher.events().is_empty(), "an already processed file must not be republished");
+    assert!(publisher.completions().is_empty());
 }

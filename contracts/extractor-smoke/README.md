@@ -47,7 +47,7 @@ same contract shape:
 | masters | `v1/manifest-masters.json` | `v1/discogs_20000101_masters.xml.gz` | `v1/expected-events-masters.ndjson` | `groovemap-discogs-masters` |
 | releases | `v1/manifest.json` | `v1/discogs_20000101_releases.xml.gz` | `v1/expected-events.ndjson` | `groovemap-discogs-releases` |
 
-Run all four as one dump with four `LOCAL_MANIFEST` (or `--local-manifest`) runs, one per
+Run all four as one dump, against one shared data directory as deployment does, with four `LOCAL_MANIFEST` (or `--local-manifest`) runs, one per
 manifest, in any order. Each run publishes its type's `data` and `file_complete` events
 and then one `extraction_complete` for that type's exchange only, all carrying version
 `20000101`. Together that is exactly one completion per type. This needs no new extractor

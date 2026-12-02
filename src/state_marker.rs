@@ -540,6 +540,24 @@ impl StateMarker {
         info!("🎉 Extraction completed for version {}", self.current_version);
     }
 
+    /// Whether any of `files` has no completed processing record in this marker.
+    ///
+    /// A completed version marker only covers the files it saw. A one-shot run that brings a
+    /// further file of the same version (for example the four local-manifest smoke runs that
+    /// share one data directory) must not be skipped on account of the files already done.
+    pub fn has_unprocessed_file(&self, files: &[String]) -> bool {
+        !self.pending_files(files).is_empty()
+    }
+
+    /// Reopen a fully processed version so a not-yet-processed file can run.
+    ///
+    /// Files already completed keep their progress and are not republished; only the new
+    /// file is processed, and the version is finalized again when its completion is sent.
+    pub fn reopen_for_new_files(&mut self) {
+        self.processing_phase.status = PhaseStatus::InProgress;
+        self.summary.overall_status = PhaseStatus::InProgress;
+    }
+
     /// Get list of files that still need processing
     pub fn pending_files(&self, all_files: &[String]) -> Vec<String> {
         all_files
