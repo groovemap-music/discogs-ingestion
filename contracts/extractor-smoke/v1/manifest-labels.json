@@ -1,0 +1,34 @@
+{
+  "contract": "groovemap.discogs-extractor-smoke",
+  "version": 1,
+  "scope": "single_file",
+  "license": "MIT",
+  "data_origin": "synthetic",
+  "catalog_event_contract": {
+    "name": "groovemap.catalog-events",
+    "version": 1,
+    "schema": "../../catalog-events/v1/schemas/event.schema.json",
+    "schema_sha256": "e89b24364448dd0496f96d1dc8b8d46198e358ac12dbd48d250dd6ef7f2967f0"
+  },
+  "input": {
+    "path": "discogs_20000101_labels.xml.gz",
+    "media_type": "application/gzip",
+    "sha256": "89343c01d1bc73a9cb8efd3e9ea371368715873c47e766b805e8889b04b30f7c",
+    "data_type": "labels",
+    "records": 1
+  },
+  "expected_event_stream": {
+    "path": "expected-events-labels.ndjson",
+    "media_type": "application/x-ndjson",
+    "sha256": "d81092216fecb035a3ba8fc3fec1a5c574a519daf4c446a2c35f9fad5462b990",
+    "events": 2,
+    "exchange": "groovemap-discogs-labels"
+  },
+  "semantic_normalizer": {
+    "name": "groovemap.discogs-extractor-smoke",
+    "version": 1,
+    "replace": {
+      "file_complete.timestamp": "2000-01-01T00:00:00Z"
+    }
+  }
+}

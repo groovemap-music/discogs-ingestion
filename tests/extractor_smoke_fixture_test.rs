@@ -19,12 +19,22 @@ const CONTRACT_ROOT: &str = "contracts/extractor-smoke/v1";
 #[derive(Default)]
 struct CapturingPublisher {
     payloads: Mutex<Vec<Vec<u8>>>,
+    exchanges: Mutex<Vec<DataType>>,
+    completions: Mutex<Vec<(String, Vec<DataType>)>>,
 }
 
 impl CapturingPublisher {
     fn push(&self, message: &Message) -> Result<()> {
         self.payloads.lock().unwrap().push(serde_json::to_vec(message)?);
         Ok(())
+    }
+
+    fn exchanges(&self) -> Vec<DataType> {
+        self.exchanges.lock().unwrap().clone()
+    }
+
+    fn completions(&self) -> Vec<(String, Vec<DataType>)> {
+        self.completions.lock().unwrap().clone()
     }
 
     fn events(&self) -> Vec<Value> {
@@ -35,16 +45,17 @@ impl CapturingPublisher {
 #[async_trait]
 impl MessagePublisher for CapturingPublisher {
     async fn setup_exchange(&self, data_type: DataType) -> Result<()> {
-        assert_eq!(data_type, DataType::Releases);
+        self.exchanges.lock().unwrap().push(data_type);
         Ok(())
     }
 
-    async fn publish(&self, message: Message, _data_type: DataType) -> Result<()> {
+    async fn publish(&self, message: Message, data_type: DataType) -> Result<()> {
+        self.exchanges.lock().unwrap().push(data_type);
         self.push(&message)
     }
 
     async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> Result<()> {
-        assert_eq!(data_type, DataType::Releases);
+        self.exchanges.lock().unwrap().push(data_type);
         for message in messages {
             self.push(&Message::Data(message))?;
         }
@@ -65,8 +76,9 @@ impl MessagePublisher for CapturingPublisher {
         version: &str,
         started_at: chrono::DateTime<Utc>,
         record_counts: HashMap<String, u64>,
-        _data_types: &[DataType],
+        data_types: &[DataType],
     ) -> Result<()> {
+        self.completions.lock().unwrap().push((version.to_string(), data_types.to_vec()));
         self.push(&Message::ExtractionComplete(ExtractionCompleteMessage {
             version: version.to_string(),
             timestamp: Utc::now(),
@@ -130,11 +142,22 @@ fn test_config(root: &Path) -> ExtractorConfig {
     }
 }
 
-#[tokio::test]
-async fn versioned_tiny_dump_produces_the_pinned_rabbitmq_event_stream() {
+/// Everything one local-manifest run produced, in publication order.
+struct Run {
+    manifest: Value,
+    expected: Vec<Value>,
+    actual: Vec<Value>,
+    exchanges: Vec<DataType>,
+    completions: Vec<(String, Vec<DataType>)>,
+    progress: u64,
+}
+
+/// Check the manifest's pinned hashes, then run its input through the production path.
+async fn run_manifest(manifest_name: &str, data_type: DataType) -> Run {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
     let contract_root = repository.join(CONTRACT_ROOT);
-    let manifest: Value = serde_json::from_slice(&std::fs::read(contract_root.join("manifest.json")).unwrap()).unwrap();
+    let manifest_path = contract_root.join(manifest_name);
+    let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
 
     assert_eq!(manifest["contract"], "groovemap.discogs-extractor-smoke");
     assert_eq!(manifest["version"], 1);
@@ -144,26 +167,22 @@ async fn versioned_tiny_dump_produces_the_pinned_rabbitmq_event_stream() {
     assert_eq!(manifest["catalog_event_contract"]["name"], "groovemap.catalog-events");
     assert_eq!(manifest["catalog_event_contract"]["version"], 1);
     assert_eq!(manifest["semantic_normalizer"]["version"], 1);
+    assert_eq!(manifest["input"]["data_type"], data_type.to_string());
+    assert_eq!(manifest["input"]["records"], 1);
+    assert_eq!(manifest["expected_event_stream"]["exchange"], format!("groovemap-discogs-{data_type}"));
 
     let input_path = contract_root.join(manifest["input"]["path"].as_str().unwrap());
     let expected_path = contract_root.join(manifest["expected_event_stream"]["path"].as_str().unwrap());
     let schema_path = contract_root.join(manifest["catalog_event_contract"]["schema"].as_str().unwrap());
 
     assert_eq!(sha256(&input_path), manifest["input"]["sha256"]);
-    assert_eq!(sha256(&expected_path), manifest["expected_event_stream"]["sha256"]);
     assert_eq!(sha256(&schema_path), manifest["catalog_event_contract"]["schema_sha256"]);
-
-    let expected = expected_events(&expected_path);
-    assert_eq!(expected.len() as u64, manifest["expected_event_stream"]["events"].as_u64().unwrap());
-    for event in &expected {
-        serde_json::from_value::<Message>(event.clone()).expect("every expected line must match a runtime catalog event type");
-    }
 
     let temp_dir = TempDir::new().unwrap();
     let state = Arc::new(RwLock::new(ExtractorState::default()));
     let publisher = Arc::new(CapturingPublisher::default());
     let factory = Arc::new(CapturingFactory { publisher: publisher.clone() });
-    let mut source = LocalManifestSource::from_manifest(&contract_root.join("manifest.json"), temp_dir.path().to_path_buf()).await.unwrap();
+    let mut source = LocalManifestSource::from_manifest(&manifest_path, temp_dir.path().to_path_buf()).await.unwrap();
     let succeeded = process_discogs_data(
         Arc::new(test_config(temp_dir.path())),
         state.clone(),
@@ -178,13 +197,73 @@ async fn versioned_tiny_dump_produces_the_pinned_rabbitmq_event_stream() {
     .unwrap();
     assert!(succeeded);
     assert!(temp_dir.path().join(manifest["input"]["path"].as_str().unwrap()).is_file());
-    assert_eq!(state.read().await.extraction_progress.releases, 1);
+
+    let progress = {
+        let state = state.read().await;
+        match data_type {
+            DataType::Artists => state.extraction_progress.artists,
+            DataType::Labels => state.extraction_progress.labels,
+            DataType::Masters => state.extraction_progress.masters,
+            DataType::Releases => state.extraction_progress.releases,
+        }
+    };
 
     let mut actual = publisher.events();
+    assert_eq!(sha256(&expected_path), manifest["expected_event_stream"]["sha256"]);
+    let expected = expected_events(&expected_path);
+    assert_eq!(expected.len() as u64, manifest["expected_event_stream"]["events"].as_u64().unwrap());
+    for event in &expected {
+        serde_json::from_value::<Message>(event.clone()).expect("every expected line must match a runtime catalog event type");
+    }
     assert_eq!(actual.len(), expected.len() + 1, "the whole production run also emits extraction_complete");
     normalize_dynamic_fields(&mut actual[..expected.len()], &manifest);
-    assert_eq!(&actual[..expected.len()], expected);
-    assert_eq!(actual[2]["type"], "extraction_complete");
-    assert_eq!(actual[2]["version"], "20000101");
-    assert_eq!(actual[2]["record_counts"]["releases"], 1);
+
+    Run { manifest, expected, actual, exchanges: publisher.exchanges(), completions: publisher.completions(), progress }
+}
+
+#[tokio::test]
+async fn versioned_tiny_dump_produces_the_pinned_rabbitmq_event_stream() {
+    let run = run_manifest("manifest.json", DataType::Releases).await;
+    assert_eq!(run.progress, 1);
+    assert_eq!(&run.actual[..run.expected.len()], run.expected);
+    let complete = &run.actual[run.expected.len()];
+    assert_eq!(complete["type"], "extraction_complete");
+    assert_eq!(complete["version"], "20000101");
+    assert_eq!(complete["record_counts"]["releases"], 1);
+    assert!(run.exchanges.iter().all(|exchange| *exchange == DataType::Releases), "a releases run touches only the releases exchange");
+    assert_eq!(run.manifest["expected_event_stream"]["exchange"], "groovemap-discogs-releases");
+}
+
+/// Four local-manifest runs of the packaged fixtures form one complete dump: each type is
+/// completed exactly once, for exactly its own exchange, and all four share the dump version.
+#[tokio::test]
+async fn four_manifest_runs_complete_every_discogs_type_exactly_once() {
+    let runs = [
+        ("manifest-artists.json", DataType::Artists),
+        ("manifest-labels.json", DataType::Labels),
+        ("manifest-masters.json", DataType::Masters),
+        ("manifest.json", DataType::Releases),
+    ];
+
+    let mut completed: Vec<(String, DataType)> = Vec::new();
+    for (manifest_name, data_type) in runs {
+        let run = run_manifest(manifest_name, data_type).await;
+        assert_eq!(run.progress, 1, "{manifest_name} extracts its one record");
+        assert_eq!(&run.actual[..run.expected.len()], run.expected, "{manifest_name} publishes its pinned event stream");
+        assert!(run.exchanges.iter().all(|exchange| *exchange == data_type), "{manifest_name} must not touch another type's exchange");
+
+        let complete = &run.actual[run.expected.len()];
+        assert_eq!(complete["type"], "extraction_complete");
+        assert_eq!(complete["record_counts"][data_type.to_string()], 1);
+        assert_eq!(run.completions.len(), 1, "{manifest_name} signals completion once");
+        let (version, data_types) = &run.completions[0];
+        assert_eq!(data_types, &vec![data_type], "{manifest_name} completes only the type it extracted");
+        completed.extend(data_types.iter().map(|data_type| (version.clone(), *data_type)));
+    }
+
+    assert_eq!(completed.len(), 4);
+    assert!(completed.iter().all(|(version, _)| version == "20000101"), "all four runs share the dump version");
+    let mut types: Vec<String> = completed.iter().map(|(_, data_type)| data_type.to_string()).collect();
+    types.sort();
+    assert_eq!(types, ["artists", "labels", "masters", "releases"]);
 }

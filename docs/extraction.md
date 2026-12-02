@@ -64,6 +64,11 @@ run its own fixture without any source checkout. Operators still have to pass
 `--local-manifest /usr/share/discogs-ingestion/contracts/extractor-smoke/v1/manifest.json`
 explicitly; the image sets no local-manifest default.
 
+The directory is a complete four-type dump: `manifest-artists.json`, `manifest-labels.json`,
+`manifest-masters.json` and `manifest.json` (releases) each stage one synthetic record
+stamped `20000101`. Four `--local-manifest` runs, one per manifest, finish one whole dump
+with exactly one `extraction_complete` per type; see `contracts/extractor-smoke/README.md`.
+
 ## The canonical `media` block
 
 Normalization attaches a `media` block to every `releases` record, alongside the raw
