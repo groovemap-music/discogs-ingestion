@@ -267,7 +267,15 @@ async fn test_process_discogs_data_skip_when_already_complete() {
     let shutdown = Arc::new(tokio::sync::Notify::new());
 
     // Create a fully completed state marker
+    // A real completed marker records every file it processed; a version is only skipped when
+    // none of the offered files is missing from that record.
     let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_processing(4);
+    for data_type in ["artists", "labels", "masters", "releases"] {
+        let file = format!("discogs_20260101_{data_type}.xml.gz");
+        marker.start_file_processing(&file);
+        marker.complete_file_processing(&file, 1);
+    }
     marker.complete_processing();
     marker.complete_extraction();
     let marker_path = StateMarker::file_path(temp_dir.path(), "20260101");
