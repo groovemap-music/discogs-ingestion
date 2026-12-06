@@ -14,7 +14,7 @@ REQUIRED_TOOL = re.compile(r"(?<![\w./-])(python(?:3(?:\.\d+)*)?|uvx?|gitleaks)(
 MISE_BOUNDARY = re.compile(r"\bmise\s+exec\s+--\s*$")
 
 # The publication-hygiene recipe from automation docs/interfaces.md ("Run publication hygiene
-# locally", automation SHA 233a6a1d2c29f8c8fe6a7c36b19dc385936a044c), copied unchanged. Its
+# locally", automation SHA 64829cf6875e9888e3277cccd3c94d9792cc1219), copied unchanged. Its
 # `python3 -I -B` is exempt from the mise rule because the recipe is fleet-owned: it mirrors the
 # interpreter choice reusable-ci.yml makes on the runner, and the script it runs is stdlib-only,
 # so routing it through `mise exec` locally would make local and CI runs differ. The exemption
@@ -30,15 +30,17 @@ hygiene *args:
       echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
       exit 2
     fi
-    cache="$(git rev-parse --git-path publication-hygiene)"
+    cache="$(git rev-parse --git-common-dir)/publication-hygiene"
     script="$cache/$pin.py"
     if [[ "${1:-}" == --fetch ]]; then
       if [[ ! -s "$script" ]]; then
         mkdir -p "$cache"
-        git init --quiet --bare "$cache/source"
-        git --git-dir="$cache/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$pin"
-        git --git-dir="$cache/source" show "$pin:scripts/publication-hygiene.py" > "$script.partial"
-        mv "$script.partial" "$script"
+        work="$(mktemp -d "$cache/fetch.XXXXXX")"
+        trap 'rm -rf "$work"' EXIT
+        git init --quiet --bare "$work/source"
+        git --git-dir="$work/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$pin"
+        git --git-dir="$work/source" show "$pin:scripts/publication-hygiene.py" > "$work/script.py"
+        mv "$work/script.py" "$script"
       fi
       exit 0
     fi
