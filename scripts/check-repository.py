@@ -12,8 +12,8 @@ from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
-AUTOMATION_CI_REVISION = "9c0473aa7042f4cd78939d4a4e8254af879c501d"
-AUTOMATION_RELEASE_REVISION = "d55ef787d397054b781473162aa6d475a9f376d9"
+AUTOMATION_CI_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
+AUTOMATION_RELEASE_REVISION = "233a6a1d2c29f8c8fe6a7c36b19dc385936a044c"
 
 
 def require(condition: bool, message: str) -> None:
@@ -202,6 +202,22 @@ require("lcov.info" not in tracked_paths, "generated coverage evidence must not 
 justfile = (ROOT / "Justfile").read_text(encoding="utf-8")
 require("-C link-arg=-fuse-ld=bfd" in justfile, "Linux coverage must override the crashing bundled rust-lld linker")
 require("cargo llvm-cov --all-features --locked --lcov" in justfile, "Rust coverage must remain enabled")
+
+# Recipes beyond the shared capability vocabulary (automation docs/justfile-contract.md, "Repository-specific extensions").
+REPOSITORY_EXTENSIONS = ("hygiene",)
+for extension in REPOSITORY_EXTENSIONS:
+    require(
+        re.search(rf"(?m)^{re.escape(extension)} \*args:$", justfile) is not None,
+        f"declared repository extension is not implemented: {extension}",
+    )
+require(
+    re.search(r"(?m)^setup: bootstrap\n    just hygiene --fetch$", justfile) is not None,
+    "setup must fetch the pinned publication-hygiene script with just hygiene --fetch",
+)
+require(
+    re.search(r'(?m)^check: .*\(hygiene "--base" "origin/main"\)$', justfile) is not None,
+    'check must run publication hygiene offline with (hygiene "--base" "origin/main")',
+)
 rust_toolchain = (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
 require("llvm-tools-preview" in rust_toolchain, "the pinned Rust toolchain must install coverage support noninteractively")
 
