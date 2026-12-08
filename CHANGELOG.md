@@ -11,6 +11,8 @@ This is a dependency-only release with no change to behaviour. The sha2 hashing 
 
 The container image is published as a linux/amd64 and linux/arm64 image index. Pin the image index digest rather than a per-platform digest, so that each host pulls the image built for its own architecture.
 
+The release also upgrades serde_json to 1.0.157, which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650, so the dependency audit passes again. This does not change behaviour.
+
 ## v0.5.0 (2026-12-02)
 
 ### Release notes
