@@ -3,6 +3,14 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.5.1 (2026-12-07)
+
+### Release notes
+
+This is a dependency-only release with no change to behaviour. The sha2 hashing crate moves to 0.11.3, and the Rust base image used to build the container is pinned to a newer digest. Operators do not need to change configuration.
+
+The container image is published as a linux/amd64 and linux/arm64 image index. Pin the image index digest rather than a per-platform digest, so that each host pulls the image built for its own architecture.
+
 ## v0.5.0 (2026-12-02)
 
 ### Release notes
