@@ -13,6 +13,16 @@ The contract preserves the `groovemap-discogs` exchange prefix and the artists, 
 masters, and releases vocabulary. Consumer repositories promote artifacts from a
 reviewed immutable commit rather than editing generated output.
 
+## The `dump_version` field
+
+Every `data` event carries `dump_version`, the version (`YYYYMMDD`) of the Discogs dump the
+record was extracted from. It equals the `version` of the run's `extraction_complete` event,
+so a consumer can tell an older record from a newer one. It is an envelope field, outside the
+`sha256` content hash: a record that is unchanged between dumps keeps its hash.
+
+`dump_version` is **additive within v1**: the event schema declares it optional, so records
+published before it was added still validate. The name matches the MusicBrainz producer's.
+
 ## The `media` field
 
 Every `releases` event carries a `media` block alongside the raw, provider-shaped

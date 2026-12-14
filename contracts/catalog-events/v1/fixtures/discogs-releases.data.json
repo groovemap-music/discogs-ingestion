@@ -45,6 +45,7 @@
       "roles": []
     }
   },
+  "dump_version": "contract-fixture",
   "formats": [
     {
       "descriptions": {

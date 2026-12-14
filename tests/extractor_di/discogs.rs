@@ -888,7 +888,10 @@ async fn test_process_single_file_with_rules_no_violations() {
 
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
-    mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
+    mock_mq.expect_publish_batch().times(1..).returning(|messages, _| {
+        assert!(messages.iter().all(|message| message.dump_version == "20260101"), "the rules pipeline stamps the run's dump version");
+        Ok(())
+    });
     mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
@@ -991,7 +994,10 @@ async fn test_process_single_file_without_rules() {
 
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
-    mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
+    mock_mq.expect_publish_batch().times(1..).returning(|messages, _| {
+        assert!(messages.iter().all(|message| message.dump_version == "20260101"), "the no-rules pipeline stamps the run's dump version");
+        Ok(())
+    });
     mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
