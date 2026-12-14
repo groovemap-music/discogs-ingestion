@@ -330,6 +330,18 @@ async fn test_download_discogs_data_propagates_download_error() {
         .create_async()
         .await;
 
+    // A published CHECKSUM covering every data file, so the run gets as far as downloading.
+    let published_checksums: String = ["artists", "labels", "masters", "releases"]
+        .iter()
+        .map(|t| format!("{}  discogs_20260101_{t}.xml.gz\n", "0".repeat(64)))
+        .collect();
+    let _checksum = server
+        .mock("GET", "/?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt")
+        .with_status(200)
+        .with_body(published_checksums)
+        .create_async()
+        .await;
+
     // Mock all download endpoints to fail
     for file_type in &["artists.xml.gz", "labels.xml.gz", "masters.xml.gz", "releases.xml.gz"] {
         let path = format!("/?download=data%2Fdiscogs_20260101_{}", file_type);

@@ -505,3 +505,161 @@ async fn full_run_still_broadcasts_to_all_four_types() {
     let success = run_completion_broadcast(&all, Ok(()), DataType::discogs()).await.unwrap();
     assert!(success);
 }
+
+// ── Published CHECKSUM is a hard gate on the real downloader ─────────────────
+//
+// Replays the 2026-12-14 ship-readiness finding: Discogs serves a bad artists body (an HTML
+// error page with HTTP 200) and a truncated labels gzip, while the published CHECKSUM is
+// missing, unreadable, or has no line for those files. The run used to verify nothing, parse
+// zero artists and half the labels, and end with `extraction_complete`, which tells consumers
+// to purge every artist. It must instead fail before any data file is fetched or parsed.
+
+/// How the CHECKSUM file is served in a scenario.
+enum PublishedChecksum {
+    /// HTTP 404.
+    NotFound,
+    /// HTTP 200 with a body that has no `sha256sum`-style line at all.
+    Unparseable,
+    /// HTTP 200 with lines for masters and releases only.
+    MissingEntries,
+    /// The version lists no CHECKSUM file; a fifth unrelated file completes the set.
+    NotListed,
+}
+
+fn gzip_bytes(content: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(content).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// Run the real `process_discogs_data` with the real `Downloader` against a mocked Discogs
+/// listing, and check the run fails before downloading, parsing, or publishing anything.
+async fn assert_run_refuses_unverifiable_dump(checksum: PublishedChecksum, expected_error: &str) {
+    let mut server = mockito::Server::new_async().await;
+    let fifth_file = match checksum {
+        PublishedChecksum::NotListed => "discogs_20260101_README.txt",
+        _ => "discogs_20260101_CHECKSUM.txt",
+    };
+    let _index = server.mock("GET", "/").with_status(200).with_body(r#"<a href="?prefix=data%2F2026%2F">2026/</a>"#).create_async().await;
+    let year_html: String = [ARTISTS_FILE, LABELS_FILE, MASTERS_FILE, RELEASES_FILE, fifth_file]
+        .iter()
+        .map(|file| format!(r#"<a href="?download=data%2F2026%2F{file}">{file}</a>"#))
+        .collect();
+    let _year = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_html).create_async().await;
+
+    let artists_body = b"<html><head><title>502 Bad Gateway</title></head><body>upstream error, please retry</body></html>\n".to_vec();
+    let labels_xml: String = (1..=2000).map(|id| format!(r#"<label id="{id}"><name>Label {id}</name></label>"#)).collect();
+    let labels_full = gzip_bytes(format!("<labels>{labels_xml}</labels>").as_bytes());
+    let labels_body = labels_full[..labels_full.len() / 2].to_vec();
+    let masters_body = gzip_bytes(br#"<masters><master id="1"><title>M</title></master></masters>"#);
+    let releases_body = gzip_bytes(br#"<releases><release id="1"><title>R</title></release></releases>"#);
+
+    let mut data_mocks = Vec::new();
+    for (file, body) in [
+        (ARTISTS_FILE, &artists_body),
+        (LABELS_FILE, &labels_body),
+        (MASTERS_FILE, &masters_body),
+        (RELEASES_FILE, &releases_body),
+    ] {
+        let mock = server
+            .mock("GET", format!("/?download=data%2F2026%2F{file}").as_str())
+            .with_status(200)
+            .with_body(body.clone())
+            .expect(0)
+            .create_async()
+            .await;
+        data_mocks.push(mock);
+    }
+
+    let checksum_path = "/?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt";
+    let _checksum = match checksum {
+        PublishedChecksum::NotFound => Some(server.mock("GET", checksum_path).with_status(404).with_body("Not Found").create_async().await),
+        PublishedChecksum::Unparseable => Some(
+            server
+                .mock("GET", checksum_path)
+                .with_status(200)
+                .with_body("<html><body>Service unavailable</body></html>")
+                .create_async()
+                .await,
+        ),
+        PublishedChecksum::MissingEntries => {
+            let body = format!("{}  {MASTERS_FILE}\n{}  {RELEASES_FILE}\n", sha256_hex(&masters_body), sha256_hex(&releases_body));
+            Some(server.mock("GET", checksum_path).with_status(200).with_body(body).create_async().await)
+        }
+        PublishedChecksum::NotListed => None,
+    };
+
+    let discogs_root = tempfile::TempDir::new().unwrap();
+    let mut source = Downloader::new_with_base_url(discogs_root.path().to_path_buf(), format!("{}/", server.url())).await.unwrap();
+
+    // Nothing may reach consumers: no batch, no file_complete, and above all no
+    // extraction_complete (the signal that starts their stale-row purge).
+    let mut publisher = crate::message_queue::MockMessagePublisher::new();
+    publisher.expect_publish_batch().never();
+    publisher.expect_send_file_complete().never();
+    publisher.expect_send_extraction_complete().never();
+    publisher.expect_setup_exchange().returning(|_| Ok(()));
+    publisher.expect_close().returning(|| Ok(()));
+    let publisher: Arc<dyn crate::message_queue::MessagePublisher> = Arc::new(publisher);
+    let mut factory = crate::runtime::MockMessageQueueFactory::new();
+    factory.expect_create().returning(move |_, _| Ok(publisher.clone()));
+
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let config = Arc::new(ExtractorConfig { discogs_root: discogs_root.path().to_path_buf(), ..Default::default() });
+    let result = process_discogs_data(
+        config,
+        state.clone(),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+        false,
+        &mut source,
+        Arc::new(factory),
+        None,
+    )
+    .await;
+
+    let error = result.expect_err("an unverifiable dump must fail the run, not complete it");
+    let chain = format!("{error:#}");
+    assert!(chain.contains(expected_error), "error should say why the dump is unverifiable: {chain}");
+    assert_ne!(state.read().await.extraction_status, ExtractionStatus::Completed);
+    for mock in &data_mocks {
+        mock.assert_async().await;
+    }
+    for file in [ARTISTS_FILE, LABELS_FILE, MASTERS_FILE, RELEASES_FILE] {
+        assert!(!discogs_root.path().join(file).exists(), "{file} must not be downloaded without a published checksum");
+    }
+    if let Some(marker) = StateMarker::load(&StateMarker::file_path(discogs_root.path(), "20260101")).await.unwrap() {
+        assert_ne!(marker.summary.overall_status, PhaseStatus::Completed);
+        assert!(marker.processing_phase.progress_by_file.is_empty(), "no file may be marked processed");
+    }
+}
+
+#[tokio::test]
+async fn run_fails_before_parsing_when_published_checksum_is_not_found() {
+    assert_run_refuses_unverifiable_dump(PublishedChecksum::NotFound, "Failed to fetch or parse the published CHECKSUM file").await;
+}
+
+#[tokio::test]
+async fn run_fails_before_parsing_when_published_checksum_is_unparseable() {
+    assert_run_refuses_unverifiable_dump(PublishedChecksum::Unparseable, "Failed to fetch or parse the published CHECKSUM file").await;
+}
+
+#[tokio::test]
+async fn run_fails_before_parsing_when_published_checksum_lacks_a_data_file() {
+    assert_run_refuses_unverifiable_dump(
+        PublishedChecksum::MissingEntries,
+        "has no entry for discogs_20260101_artists.xml.gz, discogs_20260101_labels.xml.gz",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn run_fails_before_parsing_when_no_published_checksum_is_listed() {
+    assert_run_refuses_unverifiable_dump(PublishedChecksum::NotListed, "No published CHECKSUM file is listed").await;
+}
