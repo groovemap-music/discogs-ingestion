@@ -391,6 +391,7 @@ async fn test_download_discogs_data_with_state_marker() {
         .to_string();
 
     let _year_mock = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(&year_page_html).create_async().await;
+    let _checksum_mock = mock_published_checksums(&mut server, fake_data_checksums_txt()).await;
 
     // Mock download endpoints for each file
     let file_types = ["artists", "labels", "masters", "releases"];
@@ -426,6 +427,30 @@ async fn test_download_discogs_data_with_state_marker() {
     assert_eq!(marker.download_phase.files_downloaded, 4);
     assert!(marker.download_phase.bytes_downloaded > 0);
     assert_eq!(marker.download_phase.status, crate::state_marker::PhaseStatus::Completed);
+}
+
+/// A `sha256sum`-style CHECKSUM body publishing, for each of the four 20260101 data files,
+/// the SHA-256 of `body_for(file_type)`. Every real run now requires a published entry for
+/// all four files, so tests that pre-seed local bytes publish those bytes' hashes.
+fn published_checksums_txt(body_for: impl Fn(&str) -> String) -> String {
+    ["artists", "labels", "masters", "releases"]
+        .iter()
+        .map(|file_type| {
+            let mut hasher = Sha256::new();
+            hasher.update(body_for(file_type).as_bytes());
+            format!("{}  discogs_20260101_{}.xml.gz\n", hex::encode(hasher.finalize()), file_type)
+        })
+        .collect()
+}
+
+/// Serve `body` as the 20260101 published CHECKSUM file.
+async fn mock_published_checksums(server: &mut mockito::ServerGuard, body: String) -> mockito::Mock {
+    server
+        .mock("GET", "/?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt")
+        .with_status(200)
+        .with_body(body)
+        .create_async()
+        .await
 }
 
 /// SHA-256 of the literal bodies the mockito download mocks below serve
@@ -649,6 +674,7 @@ async fn test_download_discogs_data_skips_already_downloaded() {
     </body></html>"#;
 
     let _year_mock = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_page_html).create_async().await;
+    let _checksum_mock = mock_published_checksums(&mut server, published_checksums_txt(|file_type| format!("existing {} data", file_type))).await;
 
     // Pre-create all 4 data files locally with known content and matching checksums
     let file_types = ["artists", "labels", "masters", "releases"];
@@ -748,6 +774,7 @@ async fn test_download_discogs_data_with_state_marker_skips() {
     </body></html>"#;
 
     let _year_mock = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_page_html).create_async().await;
+    let _checksum_mock = mock_published_checksums(&mut server, published_checksums_txt(|file_type| format!("state marker {} data", file_type))).await;
 
     // Pre-create all 4 data files with matching checksums
     let file_types = ["artists", "labels", "masters", "releases"];
@@ -945,6 +972,7 @@ async fn test_datasource_download_discogs_data_via_trait() {
         <a href="?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt">checksum</a>
     </body></html>"#;
     let _year_mock = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_page_html).create_async().await;
+    let _checksum_mock = mock_published_checksums(&mut server, fake_data_checksums_txt()).await;
 
     // Mock download endpoints
     let file_types = ["artists", "labels", "masters", "releases"];
@@ -1050,6 +1078,7 @@ async fn test_download_metadata_persisted_incrementally_on_mid_batch_failure() {
         <a href="?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt">checksum</a>
     </body></html>"#;
     let _year_mock = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_page_html).create_async().await;
+    let _checksum_mock = mock_published_checksums(&mut server, fake_data_checksums_txt()).await;
 
     // The three earlier files download successfully...
     let mut _ok_mocks = Vec::new();

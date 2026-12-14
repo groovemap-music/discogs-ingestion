@@ -1,7 +1,9 @@
 # GrooveMap Discogs ingestion
 
 `discogs-ingestion` downloads, verifies, parses, and normalizes Discogs XML dumps,
-then publishes versioned catalog events to RabbitMQ. This repository owns the Discogs
+then publishes versioned catalog events to RabbitMQ. Every dump file is checked against
+the SHA-256 in the monthly Discogs `CHECKSUM` file; a run whose `CHECKSUM` is missing,
+unreadable, or lacks a data file fails before anything is parsed or published. This repository owns the Discogs
 producer, its data-quality rules, event contract, generated bindings, fixtures, state
 markers, container image, tests, and release artifacts.
 

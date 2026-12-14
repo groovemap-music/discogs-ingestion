@@ -10,7 +10,7 @@ mechanical without contacting Discogs or requiring a live dump.
 | Retry and backoff | A post-connect download failure receives at most three attempts, with exponential waits of 2 seconds then 4 seconds in production. HTTP 429/503 handling remains inside the polite HTTP client and does not consume these attempts. |
 | Partial cleanup | A failed attempt's destination is removed before retry; the final partial destination is removed after the third failure. Failed bytes never enter checksum metadata. |
 | Restart semantics | A failed file restarts from byte zero. The client sends no `Range` request. Across process restarts, a file is skipped only when it exists and its SHA-256 matches durable `.discogs_metadata.json`; missing or mismatched metadata forces a fresh download. |
-| Integrity | Successful response bytes are SHA-256 hashed. When the monthly Discogs `CHECKSUM` is available, a mismatch fails the run and deletes both the file and its in-memory trust record. Fetching the published checksum is currently best-effort. |
+| Integrity | The monthly Discogs `CHECKSUM` is required. The run fails before any data file is downloaded or parsed when the version lists no `CHECKSUM`, when it cannot be fetched or parsed, or when it has no entry for any of the four data files. Successful response bytes are SHA-256 hashed and compared with the published entry; a mismatch fails the run and deletes both the file and its in-memory trust record. A file already on disk is re-downloaded when its trusted hash disagrees with the published one. |
 | Terminal error | Exhaustion returns an error retaining the final transport/HTTP cause. The batch-level error chain also names the failed dump file. |
 
 ## Comparison with musicbrainz-ingestion
@@ -26,9 +26,10 @@ The storage protocols intentionally differ:
   atomically publishes the extracted entity only after verification. It resumes a version by
   skipping each already-published entity.
 - Discogs stores the upstream gzip directly at its final filename while streaming. A crash may
-  leave that path partial, but it has no trusted metadata, so the next run restarts it. Its
-  monthly `CHECKSUM` lookup is best-effort because older or transiently incomplete Discogs
-  listings may omit it.
+  leave that path partial, but it has no trusted metadata, so the next run restarts it. Like
+  MusicBrainz, it requires its published checksums (the monthly `CHECKSUM`): without one, a
+  200 response carrying an error page or a truncated gzip would be parsed as an empty or
+  partial entity and announced as a complete dump, which starts consumers' stale-row purge.
 
 The comparison is behavioral. Repository-local constants and implementation structure are not
 a shared source contract and should not be synchronized by copying source hashes.

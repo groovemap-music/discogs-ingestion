@@ -634,10 +634,19 @@ async fn test_download_discogs_data_with_mockito() {
         .with_body(compressed.clone())
         .create_async()
         .await;
+    // The published CHECKSUM must cover every data file, or the run refuses to start.
+    let compressed_sha256 = {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(&compressed))
+    };
+    let published_checksums: String = ["artists", "labels", "masters", "releases"]
+        .iter()
+        .map(|file_type| format!("{compressed_sha256}  discogs_20260101_{file_type}.xml.gz\n"))
+        .collect();
     let _dl_checksum = server
         .mock("GET", "/?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt")
         .with_status(200)
-        .with_body(b"checksum data")
+        .with_body(published_checksums)
         .create_async()
         .await;
 

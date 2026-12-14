@@ -111,28 +111,15 @@ impl Downloader {
         let month = extract_month_from_filename(&latest_files[0].name);
         info!("📅 Latest available month: {}", month);
 
-        // Fetch the Discogs-published CHECKSUM file so each data file's SHA-256 can be
-        // verified against an authoritative source rather than only the self-generated
-        // hash computed from whatever bytes happened to arrive.
-        // Best-effort: if the CHECKSUM file can't be fetched or parsed, log and proceed
-        // without verification rather than blocking the whole dump on a transient
-        // fetch failure — this is additive hardening, not a hard gate.
-        let published_checksums = match Self::find_checksum_entry(&available_files, &latest_files) {
-            Some(checksum_file) => match self.fetch_checksums(&checksum_file).await {
-                Ok(map) => {
-                    info!("🔐 Fetched published CHECKSUM file ({} entries)", map.len());
-                    Some(map)
-                }
-                Err(e) => {
-                    warn!("⚠️ Failed to fetch/parse published CHECKSUM file — proceeding without integrity verification: {}", e);
-                    None
-                }
-            },
-            None => {
-                warn!("⚠️ No CHECKSUM file found alongside the latest monthly dump — proceeding without integrity verification");
-                None
-            }
-        };
+        // The Discogs-published CHECKSUM file is the only authority on whether the bytes that
+        // arrived are the real dump: a 200-response can carry an HTML error page or a
+        // proxy-truncated gzip, and the self-computed hash of those bytes proves nothing.
+        // Without it, such a file is parsed as an empty or partial entity and the run ends
+        // with `extraction_complete`, which tells consumers to purge every row the bad file
+        // didn't carry. So the published checksums are a hard gate: the run fails here,
+        // before anything is downloaded or parsed, unless every data file has a published
+        // entry to be verified against. A transient fetch failure costs one retried run.
+        let published_checksums = self.require_published_checksums(&available_files, &latest_files, &month).await?;
 
         // Start download phase tracking if state marker is available
         if let Some(ref mut marker) = self.state_marker {
@@ -152,10 +139,12 @@ impl Downloader {
             // 200-response body (the exact hole this bead closes). Cross-check the
             // locally-trusted checksum against the published one whenever available, and
             // force a re-download on mismatch instead of trusting it forever.
-            if !needs_download
-                && let Some(ref published) = published_checksums
-                && let Some(expected) = published.get(filename)
-            {
+            let expected = published_checksums
+                .get(filename)
+                .ok_or_else(|| anyhow::anyhow!("Published CHECKSUM has no entry for {}", filename))?
+                .clone();
+
+            if !needs_download {
                 let locally_trusted = self.metadata.get(filename).map(|info| info.checksum.as_str());
                 if locally_trusted != Some(expected.as_str()) {
                     warn!("⚠️ Locally-trusted checksum for {} does not match the published CHECKSUM — forcing re-download", filename);
@@ -187,26 +176,22 @@ impl Downloader {
                         // would be hashed by download_file, recorded as metadata truth, and
                         // never re-downloaded until the next monthly release or a manual
                         // file/metadata deletion.
-                        if let Some(ref published) = published_checksums
-                            && let Some(expected) = published.get(filename)
-                        {
-                            let actual = self.metadata.get(filename).map(|info| info.checksum.clone());
-                            if actual.as_deref() != Some(expected.as_str()) {
-                                error!(
-                                    "❌ Checksum mismatch for {}: expected {} from published CHECKSUM, got {:?}. Deleting corrupt download.",
-                                    filename, expected, actual
-                                );
-                                self.metadata.remove(filename);
-                                let local_path = self.output_directory.join(filename);
-                                if local_path.exists()
-                                    && let Err(e) = fs::remove_file(&local_path).await
-                                {
-                                    warn!("⚠️ Failed to remove corrupt file {}: {}", filename, e);
-                                }
-                                return Err(anyhow::anyhow!("Checksum verification failed for {} against published CHECKSUM", filename));
+                        let actual = self.metadata.get(filename).map(|info| info.checksum.clone());
+                        if actual.as_deref() != Some(expected.as_str()) {
+                            error!(
+                                "❌ Checksum mismatch for {}: expected {} from published CHECKSUM, got {:?}. Deleting corrupt download.",
+                                filename, expected, actual
+                            );
+                            self.metadata.remove(filename);
+                            let local_path = self.output_directory.join(filename);
+                            if local_path.exists()
+                                && let Err(e) = fs::remove_file(&local_path).await
+                            {
+                                warn!("⚠️ Failed to remove corrupt file {}: {}", filename, e);
                             }
-                            debug!("🔐 Verified {} against published CHECKSUM", filename);
+                            return Err(anyhow::anyhow!("Checksum verification failed for {} against published CHECKSUM", filename));
                         }
+                        debug!("🔐 Verified {} against published CHECKSUM", filename);
 
                         info!("✅ Successfully downloaded: {}", filename);
 
@@ -479,6 +464,36 @@ impl Downloader {
                 basename.contains("CHECKSUM") && basename.split('_').nth(1) == Some(version_id)
             })
             .cloned()
+    }
+
+    /// Fetch the published CHECKSUM for the version of `data_files` and require an entry for
+    /// every one of them. Errors when the version lists no CHECKSUM file, when it cannot be
+    /// fetched or parsed, or when any data file has no line in it — each of those leaves at
+    /// least one file with nothing to verify its bytes against.
+    async fn require_published_checksums(&self, files: &[S3FileInfo], data_files: &[S3FileInfo], month: &str) -> Result<HashMap<String, String>> {
+        let checksum_file = Self::find_checksum_entry(files, data_files).ok_or_else(|| {
+            anyhow::anyhow!("No published CHECKSUM file is listed for the {} Discogs dump; refusing to download unverifiable data", month)
+        })?;
+
+        let published = self.fetch_checksums(&checksum_file).await.with_context(|| {
+            format!("Failed to fetch or parse the published CHECKSUM file {}; refusing to download unverifiable data", checksum_file.name)
+        })?;
+
+        let missing: Vec<&str> = data_files
+            .iter()
+            .map(|f| std::path::Path::new(&f.name).file_name().and_then(|n| n.to_str()).unwrap_or(&f.name))
+            .filter(|filename| !published.contains_key(*filename))
+            .collect();
+        if !missing.is_empty() {
+            return Err(anyhow::anyhow!(
+                "Published CHECKSUM file {} has no entry for {}; refusing to download unverifiable data",
+                checksum_file.name,
+                missing.join(", ")
+            ));
+        }
+
+        info!("🔐 Fetched published CHECKSUM file ({} entries, all {} data files covered)", published.len(), data_files.len());
+        Ok(published)
     }
 
     /// Fetch and parse the Discogs-published CHECKSUM file for a version, mapping each data
