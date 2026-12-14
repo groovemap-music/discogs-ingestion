@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, bail};
 use encoding_rs_io::DecodeReaderBytesBuilder;
 use flate2::read::MultiGzDecoder;
-use quick_xml::errors::IllFormedError;
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
 use serde_json::{Map, Value};
@@ -20,6 +19,11 @@ use crate::types::{DataMessage, DataType};
 /// record 0 on every restart. A large number of errors, on the other hand, means the
 /// file is genuinely unusable, so parsing aborts.
 ///
+/// A malformed record is dropped whole, uses one unit of the budget however many errors
+/// it holds, and parsing resumes at the next record directly inside the root element:
+/// an element of the record's name nested in the dropped record (`<sublabels><label>`)
+/// is not a record. See [`OpenElements`].
+///
 /// The budget covers XML syntax errors *inside a record* only. A file that is not a
 /// whole dump fails outright, whatever the budget: any I/O error from the file or the
 /// gzip stream (truncated download, missing or bad CRC trailer, not gzip at all), an
@@ -27,6 +31,93 @@ use crate::types::{DataMessage, DataType};
 /// type's dump uses, end of input before that root element closes, and a dump that
 /// yields no records. See [`XmlParser::parse_file`].
 const MAX_MALFORMED_RECORDS_PER_FILE: u64 = 100;
+
+/// The names of the elements open at the reader's position, outermost first.
+///
+/// A record is a target element directly inside the root (depth 2). Discogs also nests
+/// elements with the record's own name inside records (`<sublabels><label id="..">`),
+/// so after a malformed record the parser must still know the real depth to find the
+/// next record. quick-xml's own end-tag check cannot give it: it pops exactly one open
+/// name per end tag, so after `<artist><name>x</artist>` it still has `<artist>` open
+/// and every later record looks nested. The parser turns that check off and matches
+/// end tags against this stack instead, recovering by name (see `parse_file`).
+#[derive(Debug, Default)]
+struct OpenElements {
+    names: String,
+    starts: Vec<usize>,
+}
+
+impl OpenElements {
+    fn depth(&self) -> usize {
+        self.starts.len()
+    }
+
+    fn push(&mut self, name: &str) {
+        self.starts.push(self.names.len());
+        self.names.push_str(name);
+    }
+
+    fn name_at(&self, index: usize) -> &str {
+        let end = self.starts.get(index + 1).copied().unwrap_or(self.names.len());
+        &self.names[self.starts[index]..end]
+    }
+
+    fn innermost(&self) -> &str {
+        self.depth().checked_sub(1).map_or("", |index| self.name_at(index))
+    }
+
+    /// Index of the innermost open element called `name`.
+    fn find(&self, name: &str) -> Option<usize> {
+        (0..self.depth()).rev().find(|&index| self.name_at(index) == name)
+    }
+
+    /// Close every element at `index` and inside it.
+    fn close_from(&mut self, index: usize) {
+        if let Some(&start) = self.starts.get(index) {
+            self.names.truncate(start);
+            self.starts.truncate(index);
+        }
+    }
+}
+
+/// Malformed-record accounting for one file: each record with an XML error is dropped
+/// and uses one unit of [`MAX_MALFORMED_RECORDS_PER_FILE`], however many errors it holds.
+struct MalformedRecords<'a> {
+    file_path: &'a Path,
+    target_element: &'static str,
+    count: u64,
+    /// The current record has already been dropped and counted; cleared when the next
+    /// record starts.
+    skipping: bool,
+}
+
+impl MalformedRecords<'_> {
+    /// Drop the record being parsed because of `reason`. Fails once the budget is spent.
+    fn skip(&mut self, position: u64, reason: &dyn std::fmt::Display) -> Result<()> {
+        crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+        if self.skipping {
+            debug!("⏭️ Further XML error at position {} in a record already skipped: {}", position, reason);
+            return Ok(());
+        }
+        self.skipping = true;
+        self.count += 1;
+        if self.count > MAX_MALFORMED_RECORDS_PER_FILE {
+            error!(
+                "❌ Aborting {:?}: more than {} malformed XML records (last at position {}): {}",
+                self.file_path, MAX_MALFORMED_RECORDS_PER_FILE, position, reason
+            );
+            bail!(
+                "Exceeded malformed-record budget of {MAX_MALFORMED_RECORDS_PER_FILE} in {:?}: last at position {position}: {reason}",
+                self.file_path
+            );
+        }
+        warn!(
+            "⚠️ Skipping malformed XML record at position {} ({}/{} tolerated), resyncing on the next <{}> directly inside the root: {}",
+            position, self.count, MAX_MALFORMED_RECORDS_PER_FILE, self.target_element, reason
+        );
+        Ok(())
+    }
+}
 
 /// Represents an element being parsed with its attributes and children
 #[derive(Debug)]
@@ -177,26 +268,12 @@ impl XmlParser {
         // `allow_dangling_amp` is set. Restore the tolerant behaviour so a single legacy
         // escaping defect does not abort a multi-GB dump.
         reader.config_mut().allow_dangling_amp = true;
-
-        let mut buf = Vec::new();
-        let mut record_count = 0u64;
-        let mut in_target_element = false;
-
-        // Stack of element contexts for building nested structure
-        let mut element_stack: Vec<ElementContext> = Vec::new();
-        // Track depth in the overall document
-        let mut depth = 0usize;
-
-        // Per-record fault isolation state: a malformed record is dropped and the parser
-        // resynchronizes on the next `<target_element>` start instead of aborting the file.
-        let mut malformed_records = 0u64;
-        let mut resyncing = false;
-        let mut last_error_position = u64::MAX;
-
-        // Whole-document state: the dump's root element must open, with the name this
-        // data type's dump uses, and close again before end of input.
-        let mut root_opened = false;
-        let mut root_closed = false;
+        // End tags are matched against `open` below, not by quick-xml: its check pops one
+        // open name per end tag whatever the name, which leaves its depth wrong after a
+        // malformed record (see `OpenElements`). With both settings off, every end tag
+        // comes back as an `End` event carrying the name as written.
+        reader.config_mut().check_end_names = false;
+        reader.config_mut().allow_unmatched_ends = true;
 
         // Determine the root and record elements based on data type
         let (root_element, target_element) = match self.data_type {
@@ -205,6 +282,26 @@ impl XmlParser {
             DataType::Masters => ("masters", "master"),
             DataType::Releases => ("releases", "release"),
         };
+
+        let mut buf = Vec::new();
+        let mut record_count = 0u64;
+        let mut in_target_element = false;
+
+        // Stack of element contexts for building nested structure
+        let mut element_stack: Vec<ElementContext> = Vec::new();
+        // The elements open in the document; its depth decides what is a record.
+        let mut open = OpenElements::default();
+
+        // Per-record fault isolation state: a malformed record is dropped, and parsing
+        // resumes at the next `<target_element>` directly inside the root instead of
+        // aborting the file.
+        let mut malformed = MalformedRecords { file_path, target_element, count: 0, skipping: false };
+        let mut last_error_position = u64::MAX;
+
+        // Whole-document state: the dump's root element must open, with the name this
+        // data type's dump uses, and close again before end of input.
+        let mut root_opened = false;
+        let mut root_closed = false;
 
         loop {
             let event = match reader.read_event_into(&mut buf) {
@@ -228,92 +325,37 @@ impl XmlParser {
                     error!("❌ XML error outside the <{}> root element of {:?} at position {}: {}", root_element, file_path, position, e);
                     return Err(e).context(format!("XML error outside the <{root_element}> root element of {file_path:?} at position {position}"));
                 }
-                // The root's end tag arrived while elements of a malformed record were still
-                // open. quick-xml pops one open name per mismatched end tag, so after a record
-                // with an unclosed tag, `</artists>` itself is reported as a mismatch and never
-                // comes back as an `End` event. It still closes the root: record that, so a
-                // complete dump with one malformed record is not mistaken for a truncated one.
-                Err(quick_xml::Error::IllFormed(IllFormedError::MismatchedEndTag { ref found, .. })) if found == root_element => {
-                    let position = reader.buffer_position();
-                    if in_target_element {
-                        // The record open at that point is cut short: drop it as malformed.
-                        malformed_records += 1;
-                        crate::telemetry::record_error(crate::telemetry::Stage::Parse);
-                        warn!("⚠️ Dropping unterminated <{}> record closed by </{}> at position {}", target_element, root_element, position);
-                    }
-                    debug!("🔚 </{}> closed the root element at position {} with a malformed record still open", root_element, position);
-                    element_stack.clear();
-                    in_target_element = false;
-                    resyncing = false;
-                    root_closed = true;
-                    depth = 0;
-
-                    buf.clear();
-                    continue;
-                }
                 Err(e) => {
+                    // Any other reader error inside the root. Mismatched end tags never get
+                    // here (they are matched against `open` in the `End` arm); what is left
+                    // either consumes the bad markup and lets parsing go on, or stops the
+                    // reader, in which case the root never closes and the file fails below.
+                    // No start or end tag was read, so `open` stays as it is.
                     let position = reader.buffer_position();
-                    malformed_records += 1;
 
                     // A repeated error at the same byte offset means the reader made no
                     // forward progress and cannot recover — abort rather than spin forever.
-                    crate::telemetry::record_error(crate::telemetry::Stage::Parse);
-
                     if position == last_error_position {
+                        crate::telemetry::record_error(crate::telemetry::Stage::Parse);
                         error!("❌ Unrecoverable XML error at position {} (no forward progress): {}", position, e);
                         return Err(e).context(format!("Unrecoverable XML parse error at position {position}"));
                     }
-                    if malformed_records > MAX_MALFORMED_RECORDS_PER_FILE {
-                        error!(
-                            "❌ Aborting {:?}: more than {} malformed XML records (last at position {}): {}",
-                            file_path, MAX_MALFORMED_RECORDS_PER_FILE, position, e
-                        );
-                        return Err(e).context(format!("Exceeded malformed-record budget of {MAX_MALFORMED_RECORDS_PER_FILE} in {file_path:?}"));
-                    }
-
-                    warn!(
-                        "⚠️ Skipping malformed XML record at position {} ({}/{} tolerated), resyncing on next <{}>: {}",
-                        position, malformed_records, MAX_MALFORMED_RECORDS_PER_FILE, target_element, e
-                    );
                     last_error_position = position;
 
-                    // Discard the partially-built record and resynchronize.
+                    malformed.skip(position, &e)?;
                     element_stack.clear();
                     in_target_element = false;
-                    resyncing = true;
 
                     buf.clear();
                     continue;
                 }
             };
 
-            // While resyncing, ignore everything until the next record start; document
-            // depth is unreliable after an error, so it is re-anchored here.
-            if resyncing {
-                match &event {
-                    Event::Start(e) | Event::Empty(e) if e.name().as_ref() == target_element => {
-                        debug!("🔄 Resynchronized on <{}> at position {}", target_element, reader.buffer_position());
-                        resyncing = false;
-                        depth = 1;
-                    }
-                    // The malformed record was the last one: the root's own end tag ends
-                    // the resync, and the `End` arm below records the root as closed.
-                    Event::End(e) if e.name().as_ref() == root_element => {
-                        resyncing = false;
-                        depth = 1;
-                    }
-                    Event::Eof => break,
-                    _ => {
-                        buf.clear();
-                        continue;
-                    }
-                }
-            }
-
             match event {
                 Event::Start(e) => {
                     let name = e.name().as_ref().to_owned();
-                    depth += 1;
+                    open.push(&name);
+                    let depth = open.depth();
 
                     if depth == 1 {
                         check_root(&name, root_element, root_closed, file_path)?;
@@ -321,7 +363,12 @@ impl XmlParser {
                     }
 
                     if name == target_element && depth == 2 {
-                        // Start of a new record at depth 2 (inside container like <artists>)
+                        // Start of a new record at depth 2 (inside container like <artists>).
+                        // A same-name element deeper down (`<sublabels><label>`) is not one.
+                        if malformed.skipping {
+                            debug!("🔄 Resynchronized on <{}> at position {}", target_element, reader.buffer_position());
+                            malformed.skipping = false;
+                        }
                         in_target_element = true;
                         element_stack.clear();
                     }
@@ -334,7 +381,7 @@ impl XmlParser {
                 Event::Empty(e) => {
                     // Self-closing element like <artist id="123" />
                     let name = e.name().as_ref().to_owned();
-                    depth += 1;
+                    let depth = open.depth() + 1;
 
                     if depth == 1 {
                         // `<artists/>`: a root with no records in it (rejected below).
@@ -345,6 +392,7 @@ impl XmlParser {
 
                     if name == target_element && depth == 2 {
                         // Self-closing target element (unlikely but handle it)
+                        malformed.skipping = false;
                         element_stack.clear();
 
                         // Send immediately since it's self-closing
@@ -375,14 +423,61 @@ impl XmlParser {
                             parent.add_child(name, child_value);
                         }
                     }
-
-                    depth = depth.saturating_sub(1);
                 }
 
                 Event::End(e) => {
                     let name = e.name().as_ref().to_owned();
+                    let depth = open.depth();
 
-                    if depth == 1 && name == root_element {
+                    if depth == 0 {
+                        // Nothing is open: an end tag before the root or after it closed.
+                        crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+                        let position = reader.buffer_position();
+                        error!("❌ End tag </{}> outside the <{}> root element of {:?} at position {}", name, root_element, file_path, position);
+                        bail!(
+                            "XML error outside the <{root_element}> root element of {file_path:?} at position {position}: end tag </{name}> closes nothing"
+                        );
+                    }
+
+                    match open.find(&name) {
+                        // The end tag of the innermost open element: well-formed.
+                        Some(index) if index + 1 == depth => {}
+                        // It closes an outer element while inner ones were never closed
+                        // (`<artist><name>x</artist>`). Close them all with it, as its author
+                        // meant, so the next record is still found directly inside the root.
+                        // This is also how `</artists>` ends the file after such a record.
+                        Some(index) => {
+                            let position = reader.buffer_position();
+                            let reason = format!("</{name}> closes <{name}> while <{}> is still open", open.innermost());
+                            malformed.skip(position, &reason)?;
+                            element_stack.clear();
+                            in_target_element = false;
+                            open.close_from(index);
+                            if index == 0 {
+                                debug!("🔚 </{}> closed the root element at position {} with elements still open", root_element, position);
+                                root_closed = true;
+                            }
+                            buf.clear();
+                            continue;
+                        }
+                        // It matches nothing open: a misspelt end tag (`<name>x</nome>`) or a
+                        // stray one. Take it as the end of the innermost element, as quick-xml
+                        // does, but never as the end of the root: only `</artists>` ends that.
+                        None => {
+                            let position = reader.buffer_position();
+                            let reason = format!("</{name}> does not match the open <{}>", open.innermost());
+                            malformed.skip(position, &reason)?;
+                            element_stack.clear();
+                            in_target_element = false;
+                            if depth > 1 {
+                                open.close_from(depth - 1);
+                            }
+                            buf.clear();
+                            continue;
+                        }
+                    }
+
+                    if depth == 1 {
                         root_closed = true;
                     }
 
@@ -434,7 +529,7 @@ impl XmlParser {
                         }
                     }
 
-                    depth = depth.saturating_sub(1);
+                    open.close_from(depth - 1);
                 }
 
                 Event::Text(e) => {
@@ -486,6 +581,7 @@ impl XmlParser {
             buf.clear();
         }
 
+        let malformed_records = malformed.count;
         if malformed_records > 0 {
             warn!("⚠️ Skipped {} malformed XML record(s) while parsing {:?} ({} records parsed)", malformed_records, file_path, record_count);
         }
