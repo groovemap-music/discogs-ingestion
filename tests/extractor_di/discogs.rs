@@ -59,10 +59,11 @@ async fn test_process_single_file_mq_setup_called() {
     assert!(result.is_err());
 }
 
-/// Write a minimal valid (empty) gzip-compressed artists XML file, as parser_test.rs does,
-/// so process_single_file can run its full pipeline to a real success.
-fn write_empty_artists_gz(path: &std::path::Path) {
-    let xml_content = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<artists>\n</artists>";
+/// Write a minimal valid gzip-compressed artists dump (one record) so process_single_file
+/// can run its full pipeline to a real success. A dump with no records is rejected by the
+/// parser, so this needs at least one.
+fn write_minimal_artists_gz(path: &std::path::Path) {
+    let xml_content = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<artists>\n<artist><id>1</id><name>Solo</name></artist>\n</artists>";
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(xml_content.as_bytes()).unwrap();
     let compressed = encoder.finish().unwrap();
@@ -78,7 +79,7 @@ async fn test_process_single_file_amqp_failure_at_send_file_complete_leaves_mark
     // silently and permanently dropped.
     let temp_dir = TempDir::new().unwrap();
     let file_name = "discogs_20260101_artists.xml.gz";
-    write_empty_artists_gz(&temp_dir.path().join(file_name));
+    write_minimal_artists_gz(&temp_dir.path().join(file_name));
 
     let config = Arc::new(test_config(temp_dir.path()));
     let state = Arc::new(RwLock::new(ExtractorState::default()));
@@ -114,7 +115,7 @@ async fn test_process_single_file_close_failure_does_not_fail_the_run() {
     // committed — so it must not flip an otherwise fully-successful file to Failed.
     let temp_dir = TempDir::new().unwrap();
     let file_name = "discogs_20260101_artists.xml.gz";
-    write_empty_artists_gz(&temp_dir.path().join(file_name));
+    write_minimal_artists_gz(&temp_dir.path().join(file_name));
 
     let config = Arc::new(test_config(temp_dir.path()));
     let state = Arc::new(RwLock::new(ExtractorState::default()));
@@ -146,7 +147,7 @@ async fn test_single_file_amqp_failure_clears_active_connection() {
     // connection in /metrics until the next run's state reset — periodic_check_days away.
     let temp_dir = TempDir::new().unwrap();
     let file_name = "discogs_20260101_artists.xml.gz";
-    write_empty_artists_gz(&temp_dir.path().join(file_name));
+    write_minimal_artists_gz(&temp_dir.path().join(file_name));
 
     let config = Arc::new(test_config(temp_dir.path()));
     let state = Arc::new(RwLock::new(ExtractorState::default()));
@@ -193,6 +194,45 @@ async fn test_single_file_parse_failure_clears_active_connection() {
 
     let s = state.read().await;
     assert!(s.active_connections.is_empty(), "failed file must not leave a phantom active connection: {:?}", s.active_connections);
+}
+
+#[tokio::test]
+async fn test_truncated_dump_never_reaches_file_complete() {
+    // Regression (F2): a dump cut short mid-download used to parse to Ok with the records
+    // read so far, and the pipeline then sent file_complete and marked the file Completed —
+    // telling consumers a partial file was the whole month. It must fail the file instead.
+    let temp_dir = TempDir::new().unwrap();
+    let file_name = "discogs_20260101_artists.xml.gz";
+    let mut xml_content = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<artists>\n");
+    for i in 0..2000 {
+        xml_content.push_str(&format!("<artist><id>{i}</id><name>Artist {i} {}</name></artist>\n", i * 7919 % 104_729));
+    }
+    xml_content.push_str("</artists>");
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(xml_content.as_bytes()).unwrap();
+    let compressed = encoder.finish().unwrap();
+    std::fs::write(temp_dir.path().join(file_name), &compressed[..compressed.len() / 2]).unwrap();
+
+    let config = Arc::new(test_config(temp_dir.path()));
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let state_marker = Arc::new(Mutex::new(StateMarker::new("20260101".to_string())));
+    let marker_path = temp_dir.path().join("marker.json");
+
+    let mut mock_mq = MockMessagePublisher::new();
+    mock_mq.expect_setup_exchange().returning(|_| Ok(()));
+    mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
+    mock_mq.expect_send_file_complete().times(0).returning(|_, _, _| Ok(()));
+    mock_mq.expect_close().times(..).returning(|| Ok(()));
+
+    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+
+    let result = process_single_file(file_name, config, state.clone(), state_marker.clone(), marker_path, mq, None).await;
+    assert!(result.is_err(), "a truncated dump must fail the file, not complete it");
+
+    let marker = state_marker.lock().await;
+    let file_status = marker.processing_phase.progress_by_file.get(file_name);
+    assert_ne!(file_status.map(|s| s.status), Some(extractor::state_marker::PhaseStatus::Completed), "a truncated dump must not be marked Completed");
+    assert!(!state.read().await.completed_files.contains(file_name), "a truncated dump must not be recorded as completed");
 }
 
 #[tokio::test]
