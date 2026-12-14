@@ -1,6 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use encoding_rs_io::DecodeReaderBytesBuilder;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
+use quick_xml::errors::IllFormedError;
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
 use serde_json::{Map, Value};
@@ -17,7 +18,14 @@ use crate::types::{DataMessage, DataType};
 /// A handful of poison records in a multi-GB monthly dump must not abort the whole
 /// file — that would leave the file permanently un-completable and re-published from
 /// record 0 on every restart. A large number of errors, on the other hand, means the
-/// file is genuinely unusable (wrong file, truncated download), so parsing aborts.
+/// file is genuinely unusable, so parsing aborts.
+///
+/// The budget covers XML syntax errors *inside a record* only. A file that is not a
+/// whole dump fails outright, whatever the budget: any I/O error from the file or the
+/// gzip stream (truncated download, missing or bad CRC trailer, not gzip at all), an
+/// XML error outside the root element, a root element other than the one this data
+/// type's dump uses, end of input before that root element closes, and a dump that
+/// yields no records. See [`XmlParser::parse_file`].
 const MAX_MALFORMED_RECORDS_PER_FILE: u64 = 100;
 
 /// Represents an element being parsed with its attributes and children
@@ -131,6 +139,16 @@ impl XmlParser {
         Self { data_type, sender, capture_raw_xml }
     }
 
+    /// Parse a gzipped Discogs dump and send each record to the pipeline.
+    ///
+    /// Returns the number of records sent. `Ok` means the whole dump was read: the
+    /// gzip stream ended cleanly (every member, CRC and length trailers included), the
+    /// expected root element (`<artists>`, `<labels>`, `<masters>` or `<releases>`)
+    /// opened and closed, and at least one record came out of it. Anything less is an
+    /// error, so a truncated, empty or wrong file is never reported as complete.
+    ///
+    /// The one early `Ok` is a dropped receiver: a downstream stage stopped, and that
+    /// stage's own error is what fails the file.
     pub async fn parse_file(&self, file_path: &Path) -> Result<u64> {
         // `file_path` comes from operator-controlled config (CLI/config file), not HTTP input.
         let file = File::open(file_path).context(format!("Failed to open file: {:?}", file_path))?; // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
@@ -142,7 +160,9 @@ impl XmlParser {
         let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         let counted = crate::telemetry::progress_reader(file, total_bytes, self.data_type.as_str());
 
-        let decoder = GzDecoder::new(counted);
+        // Multi-member aware: a gzip file may hold several concatenated members (pigz,
+        // `cat a.gz b.gz`), and `GzDecoder` stops silently after the first one.
+        let decoder = MultiGzDecoder::new(counted);
         // quick-xml 0.42 validates UTF-8 while reading and permanently ends the reader
         // after an encoding error. Normalize the decompressed stream first so malformed
         // source bytes remain visible as U+FFFD without buffering multi-GB dumps in memory.
@@ -173,17 +193,64 @@ impl XmlParser {
         let mut resyncing = false;
         let mut last_error_position = u64::MAX;
 
-        // Determine the target element based on data type
-        let target_element = match self.data_type {
-            DataType::Artists => "artist",
-            DataType::Labels => "label",
-            DataType::Masters => "master",
-            DataType::Releases => "release",
+        // Whole-document state: the dump's root element must open, with the name this
+        // data type's dump uses, and close again before end of input.
+        let mut root_opened = false;
+        let mut root_closed = false;
+
+        // Determine the root and record elements based on data type
+        let (root_element, target_element) = match self.data_type {
+            DataType::Artists => ("artists", "artist"),
+            DataType::Labels => ("labels", "label"),
+            DataType::Masters => ("masters", "master"),
+            DataType::Releases => ("releases", "release"),
         };
 
         loop {
             let event = match reader.read_event_into(&mut buf) {
                 Ok(event) => event,
+                Err(quick_xml::Error::Io(e)) => {
+                    // The file or the gzip stream failed: truncated download, bad or missing
+                    // CRC trailer, not gzip at all. No record after this point can be read,
+                    // so this is never a skippable "malformed record".
+                    crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+                    let position = reader.buffer_position();
+                    error!("❌ I/O error reading {:?} at decompressed position {} after {} records: {}", file_path, position, record_count, e);
+                    return Err(anyhow::Error::new(quick_xml::Error::Io(e))).context(format!(
+                        "Failed to read {file_path:?} at decompressed position {position} after {record_count} records (truncated or corrupt gzip?)"
+                    ));
+                }
+                Err(e) if !root_opened || root_closed => {
+                    // Outside the root element there is no record to skip and nothing to
+                    // resynchronize on: the document itself is broken.
+                    crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+                    let position = reader.buffer_position();
+                    error!("❌ XML error outside the <{}> root element of {:?} at position {}: {}", root_element, file_path, position, e);
+                    return Err(e).context(format!("XML error outside the <{root_element}> root element of {file_path:?} at position {position}"));
+                }
+                // The root's end tag arrived while elements of a malformed record were still
+                // open. quick-xml pops one open name per mismatched end tag, so after a record
+                // with an unclosed tag, `</artists>` itself is reported as a mismatch and never
+                // comes back as an `End` event. It still closes the root: record that, so a
+                // complete dump with one malformed record is not mistaken for a truncated one.
+                Err(quick_xml::Error::IllFormed(IllFormedError::MismatchedEndTag { ref found, .. })) if found == root_element => {
+                    let position = reader.buffer_position();
+                    if in_target_element {
+                        // The record open at that point is cut short: drop it as malformed.
+                        malformed_records += 1;
+                        crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+                        warn!("⚠️ Dropping unterminated <{}> record closed by </{}> at position {}", target_element, root_element, position);
+                    }
+                    debug!("🔚 </{}> closed the root element at position {} with a malformed record still open", root_element, position);
+                    element_stack.clear();
+                    in_target_element = false;
+                    resyncing = false;
+                    root_closed = true;
+                    depth = 0;
+
+                    buf.clear();
+                    continue;
+                }
                 Err(e) => {
                     let position = reader.buffer_position();
                     malformed_records += 1;
@@ -229,6 +296,12 @@ impl XmlParser {
                         resyncing = false;
                         depth = 1;
                     }
+                    // The malformed record was the last one: the root's own end tag ends
+                    // the resync, and the `End` arm below records the root as closed.
+                    Event::End(e) if e.name().as_ref() == root_element => {
+                        resyncing = false;
+                        depth = 1;
+                    }
                     Event::Eof => break,
                     _ => {
                         buf.clear();
@@ -241,6 +314,11 @@ impl XmlParser {
                 Event::Start(e) => {
                     let name = e.name().as_ref().to_owned();
                     depth += 1;
+
+                    if depth == 1 {
+                        check_root(&name, root_element, root_closed, file_path)?;
+                        root_opened = true;
+                    }
 
                     if name == target_element && depth == 2 {
                         // Start of a new record at depth 2 (inside container like <artists>)
@@ -257,6 +335,13 @@ impl XmlParser {
                     // Self-closing element like <artist id="123" />
                     let name = e.name().as_ref().to_owned();
                     depth += 1;
+
+                    if depth == 1 {
+                        // `<artists/>`: a root with no records in it (rejected below).
+                        check_root(&name, root_element, root_closed, file_path)?;
+                        root_opened = true;
+                        root_closed = true;
+                    }
 
                     if name == target_element && depth == 2 {
                         // Self-closing target element (unlikely but handle it)
@@ -275,7 +360,7 @@ impl XmlParser {
 
                             if self.sender.send(message).await.is_err() {
                                 warn!("⚠️ Receiver dropped, stopping parsing");
-                                break;
+                                return Ok(record_count);
                             }
                             record_count += 1;
                         }
@@ -296,6 +381,10 @@ impl XmlParser {
 
                 Event::End(e) => {
                     let name = e.name().as_ref().to_owned();
+
+                    if depth == 1 && name == root_element {
+                        root_closed = true;
+                    }
 
                     if in_target_element && let Some(context) = element_stack.pop() {
                         let element_value = context.into_value();
@@ -327,7 +416,7 @@ impl XmlParser {
 
                                 if self.sender.send(message).await.is_err() {
                                     warn!("⚠️ Receiver dropped, stopping parsing");
-                                    break;
+                                    return Ok(record_count);
                                 }
 
                                 record_count += 1;
@@ -401,9 +490,45 @@ impl XmlParser {
             warn!("⚠️ Skipped {} malformed XML record(s) while parsing {:?} ({} records parsed)", malformed_records, file_path, record_count);
         }
 
+        // End of input is only success when it ends a whole dump.
+        if !root_opened {
+            crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+            error!("❌ {:?} has no <{}> root element: not a Discogs {} dump", file_path, root_element, self.data_type);
+            bail!("{file_path:?} is not a Discogs {} dump: no <{root_element}> root element found", self.data_type);
+        }
+        if !root_closed {
+            crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+            error!("❌ {:?} ended before </{}> after {} records: the dump is truncated", file_path, root_element, record_count);
+            bail!("{file_path:?} ended before its <{root_element}> root element closed, after {record_count} records: the dump is truncated");
+        }
+        if record_count == 0 {
+            crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+            error!("❌ {:?} contains no <{}> records", file_path, target_element);
+            bail!("{file_path:?} contains no <{target_element}> records ({malformed_records} malformed record(s) skipped)");
+        }
+
         debug!("✅ Finished parsing {} records from {:?}", record_count, file_path);
         Ok(record_count)
     }
+}
+
+/// Check a top-level element against the root element this data type's dump uses.
+///
+/// Fails fast on the wrong root (an HTML error page, another type's dump) instead of
+/// reading the rest of a multi-GB file, and on a second top-level element after the
+/// root has closed.
+fn check_root(found: &str, root_element: &str, root_closed: bool, file_path: &Path) -> Result<()> {
+    if root_closed {
+        crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+        error!("❌ {:?} has a second top-level element <{}> after </{}>", file_path, found, root_element);
+        bail!("{file_path:?} has a second top-level element <{found}> after its <{root_element}> root element closed");
+    }
+    if found != root_element {
+        crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+        error!("❌ {:?} has root element <{}>, expected <{}>", file_path, found, root_element);
+        bail!("{file_path:?} is not the expected dump: root element is <{found}>, expected <{root_element}>");
+    }
+    Ok(())
 }
 
 /// Reconstruct an XML fragment from a parsed JSON Value using quick-xml::Writer.

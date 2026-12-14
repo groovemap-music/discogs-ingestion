@@ -23,6 +23,23 @@ forces the startup run, while `POST /trigger` accepts an optional JSON
 local to this service. No MusicBrainz health endpoint, ordering rule, or shared lock
 participates in a run.
 
+## Whole-file parsing
+
+The parser counts a dump as read only when the whole file was read. It fails the file,
+so no `file_complete` is sent and the state marker does not mark it Completed, when:
+
+- reading the file or the gzip stream fails: a truncated download, a missing or bad CRC
+  trailer, or bytes that are not gzip
+- the root element is not the one the data type's dump uses (`<artists>`, `<labels>`,
+  `<masters>` or `<releases>`), as with an HTML error page or another type's dump. This
+  is checked when the root opens, so a wrong file fails before any record is published.
+- input ends before that root element closes
+- an XML error falls outside the root element, or a second top-level element follows it
+- the dump yields no records
+
+Gzip files with several members (from `pigz` or `cat a.gz b.gz`) are read to the end.
+Inside the root element, up to 100 malformed records per file are skipped and logged.
+
 ## One-shot local smoke input
 
 Released-image integration tests may explicitly select the operator/test-only local

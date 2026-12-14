@@ -12,6 +12,8 @@ use tokio::sync::mpsc;
 
 #[tokio::test]
 async fn test_parse_empty_xml() {
+    // A dump with a root element but no records is not a usable monthly dump: it must
+    // fail, not complete the file with 0 records.
     let xml_content = r#"<?xml version="1.0" encoding="UTF-8"?>
 <artists>
 </artists>"#;
@@ -25,9 +27,8 @@ async fn test_parse_empty_xml() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
-
-    assert_eq!(count, 0);
+    let err = parser.parse_file(temp_file.path()).await.expect_err("a dump with no records must fail");
+    assert!(format!("{err:#}").contains("no <artist> records"), "unexpected error: {err:#}");
 
     // Should not receive any messages
     let result = tokio::time::timeout(tokio::time::Duration::from_millis(100), receiver.recv()).await;
@@ -559,8 +560,12 @@ async fn test_parse_large_batch_with_logging() {
 async fn test_parse_malformed_xml() {
     // Malformed XML is fault-isolated per record: the bad
     // record is dropped and parsing continues instead of aborting the whole dump file.
+    // The malformed record is the last one, so its unclosed <name> also makes quick-xml
+    // report the root's </artists> as a mismatched end tag: the root must still count as
+    // closed, or this complete dump would be rejected as truncated.
     let xml_content = r#"<?xml version="1.0" encoding="UTF-8"?>
 <artists>
+    <artist id="0"><name>Good</name></artist>
     <artist id="1">
         <name>Unclosed tag
     </artist>
@@ -578,7 +583,9 @@ async fn test_parse_malformed_xml() {
     let count = parser.parse_file(temp_file.path()).await.expect("a single malformed record must not fail the file");
 
     // The malformed record is skipped, not emitted, and the file completes normally.
-    assert_eq!(count, 0);
+    assert_eq!(count, 1);
+    let good = receiver.recv().await.expect("the good record must be published");
+    assert_eq!(good.id, "0");
     let received = tokio::time::timeout(tokio::time::Duration::from_millis(100), receiver.recv()).await;
     assert!(received.is_err(), "malformed record must not be published");
 }
@@ -739,4 +746,186 @@ async fn test_parse_aborts_past_error_budget() {
     let result = parser.parse_file(temp_file.path()).await;
 
     assert!(result.is_err(), "a file that is malformed throughout must still fail");
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Whole-file integrity (F2): `Ok` from parse_file means the whole dump was read.
+// Each case below returned `Ok` with a partial or zero count before the fix, and the
+// pipeline then sent file_complete for it.
+// ──────────────────────────────────────────────────────────────────────────────
+
+const INTEGRITY_RECORDS: usize = 2000;
+
+/// An artists dump big enough that cutting it in half lands mid-stream. The names vary
+/// so the deflate stream does not collapse to a few bytes.
+fn artists_dump_xml(records: usize) -> String {
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<artists>\n");
+    for i in 0..records {
+        xml.push_str(&format!("<artist><id>{i}</id><name>Artist {i} {}</name><profile>p{}</profile></artist>\n", i * 7919 % 104_729, i * 31));
+    }
+    xml.push_str("</artists>");
+    xml
+}
+
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn bytes_to_temp_file(bytes: &[u8]) -> NamedTempFile {
+    let mut temp_file = NamedTempFile::new().unwrap();
+    temp_file.write_all(bytes).unwrap();
+    temp_file.flush().unwrap();
+    temp_file
+}
+
+/// Parse `bytes` as a dump of `data_type`, draining the channel so a large file cannot
+/// block on backpressure. Returns the parse result and the number of records received.
+async fn parse_bytes(data_type: DataType, bytes: &[u8]) -> (anyhow::Result<u64>, usize) {
+    let temp_file = bytes_to_temp_file(bytes);
+    let (sender, mut receiver) = mpsc::channel(64);
+    let drain = tokio::spawn(async move {
+        let mut n = 0usize;
+        while receiver.recv().await.is_some() {
+            n += 1;
+        }
+        n
+    });
+    let result = XmlParser::new(data_type, sender).parse_file(temp_file.path()).await;
+    let received = drain.await.unwrap();
+    (result, received)
+}
+
+async fn expect_parse_error(data_type: DataType, bytes: &[u8], what: &str, needle: &str) {
+    let (result, received) = parse_bytes(data_type, bytes).await;
+    match result {
+        Ok(count) => panic!("{what}: expected an error, got Ok({count}) after {received} records"),
+        Err(err) => assert!(format!("{err:#}").contains(needle), "{what}: error should mention {needle:?}, got: {err:#}"),
+    }
+}
+
+#[tokio::test]
+async fn test_integrity_control_intact_dump_parses_every_record() {
+    let (result, received) = parse_bytes(DataType::Artists, &gzip_bytes(artists_dump_xml(INTEGRITY_RECORDS).as_bytes())).await;
+    assert_eq!(result.unwrap(), INTEGRITY_RECORDS as u64);
+    assert_eq!(received, INTEGRITY_RECORDS);
+}
+
+#[tokio::test]
+async fn test_integrity_gzip_cut_in_half_fails() {
+    let gz = gzip_bytes(artists_dump_xml(INTEGRITY_RECORDS).as_bytes());
+    expect_parse_error(DataType::Artists, &gz[..gz.len() / 2], "gzip cut to 50%", "Failed to read").await;
+}
+
+#[tokio::test]
+async fn test_integrity_gzip_missing_crc_trailer_fails() {
+    // Every record decompresses; only the 8-byte CRC32 + ISIZE trailer is missing.
+    let gz = gzip_bytes(artists_dump_xml(INTEGRITY_RECORDS).as_bytes());
+    expect_parse_error(DataType::Artists, &gz[..gz.len() - 8], "gzip without its trailer", "Failed to read").await;
+}
+
+#[tokio::test]
+async fn test_integrity_gzip_bad_crc_fails() {
+    let mut gz = gzip_bytes(artists_dump_xml(INTEGRITY_RECORDS).as_bytes());
+    let crc_at = gz.len() - 8;
+    gz[crc_at] ^= 0xFF;
+    expect_parse_error(DataType::Artists, &gz, "gzip with a corrupt CRC", "Failed to read").await;
+}
+
+#[tokio::test]
+async fn test_integrity_xml_cut_mid_record_fails() {
+    let xml = artists_dump_xml(INTEGRITY_RECORDS);
+    let cut = &xml.as_bytes()[..xml.len() / 2];
+    expect_parse_error(DataType::Artists, &gzip_bytes(cut), "XML cut mid-document", "truncated").await;
+}
+
+#[tokio::test]
+async fn test_integrity_xml_cut_between_records_fails() {
+    let xml = artists_dump_xml(INTEGRITY_RECORDS);
+    let half = xml.len() / 2;
+    let cut_at = half + xml[half..].find("</artist>\n").unwrap() + "</artist>\n".len();
+    expect_parse_error(DataType::Artists, &gzip_bytes(&xml.as_bytes()[..cut_at]), "XML cut between records", "truncated").await;
+}
+
+#[tokio::test]
+async fn test_integrity_gzipped_html_error_page_fails() {
+    let html = b"<!DOCTYPE html>\n<html><head><title>503 Service Unavailable</title></head><body><h1>503</h1></body></html>\n";
+    expect_parse_error(DataType::Artists, &gzip_bytes(html), "gzipped HTML page", "root element is <html>").await;
+}
+
+#[tokio::test]
+async fn test_integrity_plain_html_not_gzip_fails() {
+    let html = b"<html><head><title>403 Forbidden</title></head><body>AccessDenied</body></html>\n";
+    expect_parse_error(DataType::Artists, html, "plain HTML, not gzip", "Failed to read").await;
+}
+
+#[tokio::test]
+async fn test_integrity_zero_byte_file_fails() {
+    let (result, received) = parse_bytes(DataType::Artists, b"").await;
+    assert!(result.is_err(), "a zero-byte file must fail, got {result:?}");
+    assert_eq!(received, 0);
+}
+
+#[tokio::test]
+async fn test_integrity_wrong_dump_type_fails_before_emitting_records() {
+    let releases = r#"<?xml version="1.0" encoding="UTF-8"?>
+<releases>
+    <release id="1"><title>One</title></release>
+    <release id="2"><title>Two</title></release>
+</releases>"#;
+    let (result, received) = parse_bytes(DataType::Artists, &gzip_bytes(releases.as_bytes())).await;
+    let err = result.expect_err("an artists parser fed a releases dump must fail");
+    assert!(format!("{err:#}").contains("root element is <releases>, expected <artists>"), "unexpected error: {err:#}");
+    assert_eq!(received, 0);
+}
+
+#[tokio::test]
+async fn test_integrity_self_closing_root_fails() {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<artists/>";
+    expect_parse_error(DataType::Artists, &gzip_bytes(xml.as_bytes()), "self-closing root", "no <artist> records").await;
+}
+
+#[tokio::test]
+async fn test_integrity_second_root_element_fails() {
+    let xml =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<artists><artist><id>1</id></artist></artists>\n<artists><artist><id>2</id></artist></artists>";
+    expect_parse_error(DataType::Artists, &gzip_bytes(xml.as_bytes()), "two root elements", "second top-level element").await;
+}
+
+#[tokio::test]
+async fn test_integrity_all_records_malformed_fails() {
+    // Within the malformed-record budget, but nothing usable came out of the file.
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<artists>\n<artist><name>Bad</nome></artist>\n</artists>";
+    expect_parse_error(DataType::Artists, &gzip_bytes(xml.as_bytes()), "only malformed records", "no <artist> records").await;
+}
+
+#[tokio::test]
+async fn test_integrity_multi_member_gzip_parses_every_record() {
+    // pigz and `cat a.gz b.gz` produce several gzip members; all of them are the file.
+    let xml = artists_dump_xml(INTEGRITY_RECORDS);
+    let half = xml.len() / 2;
+    let mut gz = gzip_bytes(&xml.as_bytes()[..half]);
+    gz.extend_from_slice(&gzip_bytes(&xml.as_bytes()[half..]));
+    let (result, received) = parse_bytes(DataType::Artists, &gz).await;
+    assert_eq!(result.unwrap(), INTEGRITY_RECORDS as u64);
+    assert_eq!(received, INTEGRITY_RECORDS);
+}
+
+#[tokio::test]
+async fn test_integrity_each_data_type_checks_its_own_root() {
+    let cases = [
+        (DataType::Labels, "labels", "label"),
+        (DataType::Masters, "masters", "master"),
+        (DataType::Releases, "releases", "release"),
+    ];
+    for (data_type, root, record) in cases {
+        let good = format!("<{root}><{record} id=\"1\"><name>x</name></{record}></{root}>");
+        let (result, received) = parse_bytes(data_type, &gzip_bytes(good.as_bytes())).await;
+        assert_eq!(result.unwrap(), 1, "{root}: a well-formed dump must parse");
+        assert_eq!(received, 1);
+
+        let truncated = format!("<{root}><{record} id=\"1\"><name>x</name></{record}>");
+        expect_parse_error(data_type, &gzip_bytes(truncated.as_bytes()), root, "truncated").await;
+    }
 }
