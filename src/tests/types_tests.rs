@@ -114,7 +114,13 @@ fn test_message_serialization() {
 
 #[test]
 fn test_file_complete_message() {
-    let msg = FileCompleteMessage { data_type: "artists".to_string(), timestamp: Utc::now(), total_processed: 1000, file: "test.xml".to_string() };
+    let msg = FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: Utc::now(),
+        total_processed: 1000,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     assert_eq!(msg.data_type, "artists");
     assert_eq!(msg.total_processed, 1000);
@@ -134,7 +140,13 @@ fn test_message_enum_data() {
 
 #[test]
 fn test_message_enum_file_complete() {
-    let file_msg = FileCompleteMessage { data_type: "labels".to_string(), timestamp: Utc::now(), total_processed: 500, file: "test.xml".to_string() };
+    let file_msg = FileCompleteMessage {
+        data_type: "labels".to_string(),
+        timestamp: Utc::now(),
+        total_processed: 500,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     let message = Message::FileComplete(file_msg);
     match message {
@@ -149,7 +161,13 @@ fn test_message_enum_extraction_complete() {
     record_counts.insert("artists".to_string(), 9957079);
     record_counts.insert("labels".to_string(), 2349729);
 
-    let msg = ExtractionCompleteMessage { version: "20260101".to_string(), timestamp: Utc::now(), started_at: Utc::now(), record_counts };
+    let msg = ExtractionCompleteMessage {
+        version: "20260101".to_string(),
+        timestamp: Utc::now(),
+        started_at: Utc::now(),
+        record_counts,
+        skipped_line_counts: std::collections::HashMap::new(),
+    };
 
     let message = Message::ExtractionComplete(msg);
     match message {
@@ -167,7 +185,13 @@ fn test_extraction_complete_serialization_format() {
     let mut record_counts = std::collections::HashMap::new();
     record_counts.insert("artists".to_string(), 100);
 
-    let msg = ExtractionCompleteMessage { version: "20260101".to_string(), timestamp: Utc::now(), started_at: Utc::now(), record_counts };
+    let msg = ExtractionCompleteMessage {
+        version: "20260101".to_string(),
+        timestamp: Utc::now(),
+        started_at: Utc::now(),
+        record_counts,
+        skipped_line_counts: std::collections::HashMap::new(),
+    };
 
     let message = Message::ExtractionComplete(msg);
     let json_str = serde_json::to_string(&message).unwrap();
@@ -219,4 +243,48 @@ fn test_calculate_content_hash_empty_value() {
 
     // Null and empty object should produce different hashes
     assert_ne!(null_hash, empty_obj_hash);
+}
+
+#[test]
+fn test_control_events_carry_the_contract_skipped_fields() {
+    use crate::generated::catalog_contract::{SKIPPED_LINE_COUNTS_FIELD, SKIPPED_LINES_FIELD};
+
+    let file = Message::FileComplete(FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: Utc::now(),
+        total_processed: 9,
+        file: "discogs_20260101_artists.xml.gz".to_string(),
+        skipped_lines: 1,
+    });
+    let value = serde_json::to_value(&file).unwrap();
+    assert_eq!(value[SKIPPED_LINES_FIELD], 1);
+
+    let completion = Message::ExtractionComplete(ExtractionCompleteMessage {
+        version: "20260101".to_string(),
+        timestamp: Utc::now(),
+        started_at: Utc::now(),
+        record_counts: [("artists".to_string(), 9)].into(),
+        skipped_line_counts: [("artists".to_string(), 1)].into(),
+    });
+    let value = serde_json::to_value(&completion).unwrap();
+    assert_eq!(value[SKIPPED_LINE_COUNTS_FIELD]["artists"], 1);
+}
+
+#[test]
+fn test_control_events_without_skipped_fields_still_deserialize() {
+    // A message published before the fields existed has neither; it must still load.
+    let file: Message = serde_json::from_str(
+        r#"{"type":"file_complete","data_type":"artists","timestamp":"2000-01-01T00:00:00Z","total_processed":1,"file":"a.xml.gz"}"#,
+    )
+    .unwrap();
+    assert!(matches!(file, Message::FileComplete(FileCompleteMessage { skipped_lines: 0, .. })));
+
+    let completion: Message = serde_json::from_str(
+        r#"{"type":"extraction_complete","version":"v","timestamp":"2000-01-01T00:00:00Z","started_at":"2000-01-01T00:00:00Z","record_counts":{"artists":1}}"#,
+    )
+    .unwrap();
+    match completion {
+        Message::ExtractionComplete(m) => assert!(m.skipped_line_counts.is_empty()),
+        other => panic!("expected extraction_complete, got {other:?}"),
+    }
 }

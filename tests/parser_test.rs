@@ -1,7 +1,7 @@
 // Additional integration tests for parser module
 // Tests edge cases, error handling, and complex XML structures
 
-use extractor::parser::XmlParser;
+use extractor::parser::{MALFORMED_RECORD_SAMPLE, ParseSummary, XmlParser};
 use extractor::types::DataType;
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -53,7 +53,7 @@ async fn test_parse_multiple_records() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 3);
 
@@ -90,7 +90,7 @@ async fn test_parse_with_special_characters() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -119,7 +119,7 @@ async fn test_parse_with_cdata() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -165,7 +165,7 @@ async fn test_parse_deeply_nested_structure() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Releases, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -199,7 +199,7 @@ async fn test_parse_labels_data_type() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Labels, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -227,7 +227,7 @@ async fn test_parse_masters_data_type() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Masters, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -257,7 +257,7 @@ async fn test_parse_with_empty_elements() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -288,7 +288,7 @@ async fn test_parse_with_whitespace() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -316,7 +316,7 @@ async fn test_parser_emits_empty_hash() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 2);
 
@@ -351,7 +351,7 @@ async fn test_parse_with_array_elements() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -385,7 +385,7 @@ async fn test_parse_release_with_id_field() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Releases, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -416,7 +416,7 @@ async fn test_parse_master_with_id_field() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Masters, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -477,7 +477,7 @@ async fn test_parse_large_batch() {
 
     let (sender, mut receiver) = mpsc::channel(200);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 100);
 
@@ -510,7 +510,7 @@ async fn test_parse_element_with_text_only() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -543,7 +543,7 @@ async fn test_parse_large_batch_with_logging() {
 
     let (sender, mut receiver) = mpsc::channel(2000);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1500);
 
@@ -580,10 +580,12 @@ async fn test_parse_malformed_xml() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.expect("a single malformed record must not fail the file");
+    let summary = parser.parse_file(temp_file.path()).await.expect("the parser reads past a malformed record and reports it");
 
-    // The malformed record is skipped, not emitted, and the file completes normally.
-    assert_eq!(count, 1);
+    // The malformed record is skipped, not emitted, and counted: the caller fails the file
+    // unless DISCOGS_MAX_MALFORMED_RECORDS allows it.
+    assert_eq!((summary.records, summary.malformed_records), (1, 1));
+    assert_eq!(summary.first_malformed_positions.len(), 1);
     let good = receiver.recv().await.expect("the good record must be published");
     assert_eq!(good.id, "0");
     let received = tokio::time::timeout(tokio::time::Duration::from_millis(100), receiver.recv()).await;
@@ -612,7 +614,7 @@ async fn test_parse_mixed_content_element() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -648,7 +650,7 @@ async fn test_parse_numeric_char_ref() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -685,7 +687,7 @@ async fn test_parse_bare_ampersand_in_text() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
     drop(parser); // release the sender so the drain loop below terminates
 
     assert_eq!(count, 3, "a bare ampersand must not abort the dump");
@@ -716,7 +718,9 @@ async fn test_parse_skips_malformed_record() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.expect("one poison record must not fail the file");
+    let summary = parser.parse_file(temp_file.path()).await.expect("the parser reads past a poison record and reports it");
+    assert_eq!(summary.malformed_records, 1, "the poison record must be counted");
+    let count = summary.records;
     drop(parser); // release the sender so the drain loop below terminates
 
     let mut ids = Vec::new();
@@ -731,8 +735,8 @@ async fn test_parse_skips_malformed_record() {
 }
 
 #[tokio::test]
-async fn test_parse_aborts_past_error_budget() {
-    // Beyond the tolerated malformed-record budget the file is considered unusable.
+async fn test_parse_fails_when_every_record_is_malformed() {
+    // A file whose records are all malformed yields no records, so it is not a usable dump.
     let mut xml_content = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<artists>\n");
     for i in 0..200 {
         xml_content.push_str(&format!("    <artist id=\"{i}\"><name>Bad {i}</nome></artist>\n"));
@@ -743,9 +747,9 @@ async fn test_parse_aborts_past_error_budget() {
 
     let (sender, _receiver) = mpsc::channel(1024);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let result = parser.parse_file(temp_file.path()).await;
-
-    assert!(result.is_err(), "a file that is malformed throughout must still fail");
+    let err = parser.parse_file(temp_file.path()).await.expect_err("a file that is malformed throughout must still fail");
+    let message = format!("{err:#}");
+    assert!(message.contains("no <artist> records") && message.contains("200 malformed"), "unexpected error: {message}");
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -758,7 +762,7 @@ async fn test_parse_aborts_past_error_budget() {
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// Parse `xml` as a dump of `data_type` and return the result and every published record.
-async fn parse_records(data_type: DataType, xml: &str) -> (anyhow::Result<u64>, Vec<extractor::types::DataMessage>) {
+async fn parse_records(data_type: DataType, xml: &str) -> (anyhow::Result<ParseSummary>, Vec<extractor::types::DataMessage>) {
     let temp_file = gzip_to_temp_file(xml);
     let (sender, mut receiver) = mpsc::channel(64);
     let drain = tokio::spawn(async move {
@@ -771,6 +775,11 @@ async fn parse_records(data_type: DataType, xml: &str) -> (anyhow::Result<u64>, 
     let result = XmlParser::new(data_type, sender).parse_file(temp_file.path()).await;
     let records = drain.await.unwrap();
     (result, records)
+}
+
+/// Records sent and malformed records dropped, from a summary.
+fn counts(summary: ParseSummary) -> (u64, u64) {
+    (summary.records, summary.malformed_records)
 }
 
 fn ids(records: &[extractor::types::DataMessage]) -> Vec<&str> {
@@ -792,7 +801,7 @@ async fn test_malformed_label_with_sublabels_resyncs_on_next_top_level_label() {
 
     let (result, records) = parse_records(DataType::Labels, xml).await;
 
-    assert_eq!(result.expect("one malformed label must not fail the file"), 4);
+    assert_eq!(counts(result.expect("the parser reports a malformed label instead of failing")), (4, 1));
     assert_eq!(ids(&records), ["1", "3", "4", "5"], "the sublabel must not be published as a label, and no valid label may be lost");
     for record in &records {
         assert!(record.data.get("@id").is_none() && record.data.get("#text").is_none(), "a sublabel leaked out as a record: {:?}", record.data);
@@ -812,11 +821,11 @@ async fn test_malformed_record_matches_control_file() {
 <label><id>5</id><name>Five</name></label>
 </labels>"#;
     let (result, records) = parse_records(DataType::Labels, control).await;
-    assert_eq!(result.unwrap(), 5);
+    assert_eq!(counts(result.unwrap()), (5, 0));
     assert_eq!(ids(&records), ["1", "2", "3", "4", "5"]);
 
     let (result, records) = parse_records(DataType::Labels, &control.replace("<name>Two</name>", "<name>Two</nome>")).await;
-    assert_eq!(result.unwrap(), 4);
+    assert_eq!(counts(result.unwrap()), (4, 1));
     assert_eq!(ids(&records), ["1", "3", "4", "5"]);
 }
 
@@ -829,7 +838,7 @@ async fn test_malformed_nested_label_drops_only_its_record() {
 <label><id>3</id><name>Three</name><sublabels><label id="903">Sub 3</label></sublabels></label>
 </labels>"#;
     let (result, records) = parse_records(DataType::Labels, xml).await;
-    assert_eq!(result.unwrap(), 2);
+    assert_eq!(counts(result.unwrap()), (2, 1));
     assert_eq!(ids(&records), ["1", "3"]);
 }
 
@@ -844,7 +853,7 @@ async fn test_unclosed_child_mid_file_resyncs_on_next_record() {
 <artist><id>4</id><name>Four</name></artist>
 </artists>"#;
     let (result, records) = parse_records(DataType::Artists, xml).await;
-    assert_eq!(result.unwrap(), 3);
+    assert_eq!(counts(result.unwrap()), (3, 1));
     assert_eq!(ids(&records), ["1", "3", "4"]);
 }
 
@@ -857,7 +866,7 @@ async fn test_unclosed_child_with_nested_label_resyncs_on_next_top_level_label()
 <label><id>3</id><name>Three</name></label>
 </labels>"#;
     let (result, records) = parse_records(DataType::Labels, xml).await;
-    assert_eq!(result.unwrap(), 2);
+    assert_eq!(counts(result.unwrap()), (2, 1));
     assert_eq!(ids(&records), ["1", "3"]);
 }
 
@@ -872,7 +881,10 @@ async fn test_stray_end_tag_between_records_does_not_close_the_root() {
 <label><id>3</id><name>Three</name></label>
 </labels>"#;
     let (result, records) = parse_records(DataType::Labels, xml).await;
-    assert_eq!(result.unwrap(), 3);
+    // Nothing was lost here, but the parser cannot tell a stray tag from a record whose
+    // start tag it failed to read, so the error still counts, and a file with it fails
+    // under the default limit instead of hiding a possible loss.
+    assert_eq!(counts(result.unwrap()), (3, 1));
     assert_eq!(ids(&records), ["1", "2", "3"]);
 }
 
@@ -886,7 +898,7 @@ async fn test_stray_end_tag_inside_record_drops_only_that_record() {
 <label><id>3</id><name>Three</name></label>
 </labels>"#;
     let (result, records) = parse_records(DataType::Labels, xml).await;
-    assert_eq!(result.unwrap(), 2);
+    assert_eq!(counts(result.unwrap()), (2, 1));
     assert_eq!(ids(&records), ["1", "3"]);
 }
 
@@ -898,14 +910,15 @@ async fn test_misspelt_record_end_tag_resyncs_on_next_record() {
 <label><id>3</id><name>Three</name></label>
 </labels>"#;
     let (result, records) = parse_records(DataType::Labels, xml).await;
-    assert_eq!(result.unwrap(), 2);
+    assert_eq!(counts(result.unwrap()), (2, 1));
     assert_eq!(ids(&records), ["1", "3"]);
 }
 
 #[tokio::test]
 async fn test_malformed_record_errors_count_once_per_record() {
-    // A record with several bad end tags uses one unit of the budget, so exactly the
-    // budget's worth of such records still completes and one more fails the file.
+    // A record with several bad end tags is one malformed record, and there is no hidden
+    // budget in the parser: however many there are, all are counted and the file is read
+    // to its end. Only the first MALFORMED_RECORD_SAMPLE are named by position.
     fn dump(bad: usize) -> String {
         let mut xml = String::from("<labels>\n<label><id>0</id><name>Good</name></label>\n");
         for i in 1..=bad {
@@ -913,16 +926,42 @@ async fn test_malformed_record_errors_count_once_per_record() {
                 "<label><id>{i}</id><name>Bad</nome><profile>p</profle><sublabels><label id=\"9{i}\">S</label></sublabels></label>\n"
             ));
         }
-        xml.push_str("</labels>");
+        xml.push_str("<label><id>last</id><name>Good</name></label>\n</labels>");
         xml
     }
-    let (result, records) = parse_records(DataType::Labels, &dump(100)).await;
-    assert_eq!(result.expect("100 malformed records are within the budget"), 1);
-    assert_eq!(ids(&records), ["0"]);
+    let (result, records) = parse_records(DataType::Labels, &dump(3)).await;
+    let summary = result.expect("malformed records are counted, not fatal, in the parser");
+    assert_eq!(counts(summary.clone()), (2, 3));
+    assert_eq!(summary.first_malformed_positions.len(), 3);
+    assert!(summary.first_malformed_positions.windows(2).all(|w| w[0] < w[1]), "positions in file order: {summary:?}");
+    assert_eq!(ids(&records), ["0", "last"]);
 
-    let (result, _) = parse_records(DataType::Labels, &dump(101)).await;
-    let err = result.expect_err("101 malformed records exceed the budget");
-    assert!(format!("{err:#}").contains("malformed-record budget"), "unexpected error: {err:#}");
+    let (result, records) = parse_records(DataType::Labels, &dump(250)).await;
+    let summary = result.expect("there is no abort budget in the parser; the caller applies the operator's limit");
+    assert_eq!(counts(summary.clone()), (2, 250));
+    assert_eq!(summary.first_malformed_positions.len(), MALFORMED_RECORD_SAMPLE);
+    assert_eq!(ids(&records), ["0", "last"], "the record after the malformed run is still read");
+}
+
+#[tokio::test]
+async fn test_every_tenth_record_malformed_is_counted() {
+    // The F4 evidence: 1000 artists with every 10th malformed returned Ok(900) and the 100
+    // dropped records were reported nowhere. The summary now carries them.
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<artists>\n");
+    for i in 0..1000 {
+        if i % 10 == 9 {
+            xml.push_str(&format!("<artist><id>{i}</id><name>Bad {i}</nome></artist>\n"));
+        } else {
+            xml.push_str(&format!("<artist><id>{i}</id><name>Good {i}</name></artist>\n"));
+        }
+    }
+    xml.push_str("</artists>");
+
+    let (result, records) = parse_records(DataType::Artists, &xml).await;
+    let summary = result.unwrap();
+    assert_eq!(counts(summary.clone()), (900, 100));
+    assert_eq!(records.len(), 900);
+    assert_eq!(summary.first_malformed_positions.len(), MALFORMED_RECORD_SAMPLE);
 }
 
 #[tokio::test]
@@ -975,7 +1014,7 @@ fn bytes_to_temp_file(bytes: &[u8]) -> NamedTempFile {
 
 /// Parse `bytes` as a dump of `data_type`, draining the channel so a large file cannot
 /// block on backpressure. Returns the parse result and the number of records received.
-async fn parse_bytes(data_type: DataType, bytes: &[u8]) -> (anyhow::Result<u64>, usize) {
+async fn parse_bytes(data_type: DataType, bytes: &[u8]) -> (anyhow::Result<ParseSummary>, usize) {
     let temp_file = bytes_to_temp_file(bytes);
     let (sender, mut receiver) = mpsc::channel(64);
     let drain = tokio::spawn(async move {
@@ -993,7 +1032,7 @@ async fn parse_bytes(data_type: DataType, bytes: &[u8]) -> (anyhow::Result<u64>,
 async fn expect_parse_error(data_type: DataType, bytes: &[u8], what: &str, needle: &str) {
     let (result, received) = parse_bytes(data_type, bytes).await;
     match result {
-        Ok(count) => panic!("{what}: expected an error, got Ok({count}) after {received} records"),
+        Ok(summary) => panic!("{what}: expected an error, got Ok({summary:?}) after {received} records"),
         Err(err) => assert!(format!("{err:#}").contains(needle), "{what}: error should mention {needle:?}, got: {err:#}"),
     }
 }
@@ -1001,7 +1040,7 @@ async fn expect_parse_error(data_type: DataType, bytes: &[u8], what: &str, needl
 #[tokio::test]
 async fn test_integrity_control_intact_dump_parses_every_record() {
     let (result, received) = parse_bytes(DataType::Artists, &gzip_bytes(artists_dump_xml(INTEGRITY_RECORDS).as_bytes())).await;
-    assert_eq!(result.unwrap(), INTEGRITY_RECORDS as u64);
+    assert_eq!(result.unwrap().records, INTEGRITY_RECORDS as u64);
     assert_eq!(received, INTEGRITY_RECORDS);
 }
 
@@ -1088,7 +1127,8 @@ async fn test_integrity_second_root_element_fails() {
 
 #[tokio::test]
 async fn test_integrity_all_records_malformed_fails() {
-    // Within the malformed-record budget, but nothing usable came out of the file.
+    // The F4 evidence's single-record case: it used to return Ok(0). Nothing usable came
+    // out of the file, so the parser itself fails it, whatever the malformed-record limit.
     let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<artists>\n<artist><name>Bad</nome></artist>\n</artists>";
     expect_parse_error(DataType::Artists, &gzip_bytes(xml.as_bytes()), "only malformed records", "no <artist> records").await;
 }
@@ -1101,7 +1141,7 @@ async fn test_integrity_multi_member_gzip_parses_every_record() {
     let mut gz = gzip_bytes(&xml.as_bytes()[..half]);
     gz.extend_from_slice(&gzip_bytes(&xml.as_bytes()[half..]));
     let (result, received) = parse_bytes(DataType::Artists, &gz).await;
-    assert_eq!(result.unwrap(), INTEGRITY_RECORDS as u64);
+    assert_eq!(result.unwrap().records, INTEGRITY_RECORDS as u64);
     assert_eq!(received, INTEGRITY_RECORDS);
 }
 
@@ -1115,7 +1155,7 @@ async fn test_integrity_each_data_type_checks_its_own_root() {
     for (data_type, root, record) in cases {
         let good = format!("<{root}><{record} id=\"1\"><name>x</name></{record}></{root}>");
         let (result, received) = parse_bytes(data_type, &gzip_bytes(good.as_bytes())).await;
-        assert_eq!(result.unwrap(), 1, "{root}: a well-formed dump must parse");
+        assert_eq!(result.unwrap().records, 1, "{root}: a well-formed dump must parse");
         assert_eq!(received, 1);
 
         let truncated = format!("<{root}><{record} id=\"1\"><name>x</name></{record}>");

@@ -7,7 +7,13 @@ fn create_test_data_message(id: &str) -> DataMessage {
 }
 
 fn create_test_file_complete() -> FileCompleteMessage {
-    FileCompleteMessage { data_type: "artists".to_string(), timestamp: chrono::Utc::now(), total_processed: 100, file: "test.xml.gz".to_string() }
+    FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_processed: 100,
+        file: "test.xml.gz".to_string(),
+        skipped_lines: 0,
+    }
 }
 
 #[test]
@@ -112,6 +118,7 @@ fn test_file_complete_message_fields() {
         timestamp: chrono::Utc::now(),
         total_processed: 12345,
         file: "discogs_20241201_labels.xml.gz".to_string(),
+        skipped_lines: 0,
     };
 
     assert_eq!(msg.data_type, "labels");

@@ -13,6 +13,28 @@ The contract preserves the `groovemap-discogs` exchange prefix and the artists, 
 masters, and releases vocabulary. Consumer repositories promote artifacts from a
 reviewed immutable commit rather than editing generated output.
 
+## Control event skipped counts
+
+`file_complete` carries `skipped_lines`: the file's malformed records, which held an XML
+error and so were dropped and never published. `total_processed` counts only the records
+that were sent. `extraction_complete` carries `skipped_line_counts`, the same count per
+entity type, beside `record_counts`. The names are shared with the MusicBrainz producer,
+whose unit is an unparsable JSONL line, so a consumer reads one shape from both sources:
+for both, the field counts source records that were lost before publication.
+
+A file with more malformed records than the producer's `DISCOGS_MAX_MALFORMED_RECORDS`
+(default 0) fails and sends neither event, so under the default both counts are 0; a
+non-zero count means an operator raised the limit and accepted the loss.
+`extraction_complete` is never sent with a zero or missing `record_counts` entry for a type
+it is sent to.
+
+Both fields are additive within contract v1. `schemas/event.schema.json` declares them,
+since the control schemas reject unknown properties, without making them required, so a
+message published before they existed still validates and a consumer must treat their
+absence as unknown. `just contract` writes their names into the generated bindings
+(`SKIPPED_LINES_FIELD`, `SKIPPED_LINE_COUNTS_FIELD`), and `just contract-check` fails if the
+schema stops declaring them or makes them required.
+
 ## The `media` field
 
 Every `releases` event carries a `media` block alongside the raw, provider-shaped

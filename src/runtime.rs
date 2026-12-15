@@ -62,6 +62,9 @@ pub struct ExtractorState {
     pub completed_files: HashSet<String>,
     pub active_connections: HashMap<DataType, String>,
     pub error_count: u64,
+    /// Malformed records dropped this run, per entity type. Reported on `/health` and
+    /// `/metrics`, so dropped records are visible without OpenTelemetry.
+    pub malformed_records: ExtractionProgress,
     pub extraction_status: ExtractionStatus,
 }
 

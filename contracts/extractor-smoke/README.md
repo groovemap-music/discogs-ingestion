@@ -29,8 +29,10 @@ hash, completion signal, and catalog-event schema version.
 
 ## Running the four types as one dump
 
-`v1/manifest.json` and its releases input are a single-file contract and stay
-byte-identical, because released-fixture and media smokes pin them. A single-file run
+`v1/manifest.json` and its releases input are a single-file contract, and released-fixture
+and media smokes pin them, so they change only with the producer's event contract: the
+`file_complete` events in the expected streams carry `skipped_lines` (0 for these clean
+inputs), and each manifest records the event schema digest. A single-file run
 completes only the type it extracted (a stale-row purge starts on a type's
 `extraction_complete`, so signalling an unextracted type would purge rows nothing
 refreshed). A releases-only fixture therefore can never finish a whole import, and a gate

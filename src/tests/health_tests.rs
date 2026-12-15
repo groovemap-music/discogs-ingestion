@@ -366,3 +366,29 @@ async fn test_metrics_and_health_report_same_types() {
         assert!(metrics_json.0.get(format!("extraction_progress_{data_type}")).is_some(), "/metrics is missing {data_type}");
     }
 }
+
+#[tokio::test]
+async fn test_health_and_metrics_report_malformed_records() {
+    // Dropped records must be visible without OpenTelemetry, on both endpoints.
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    {
+        let mut s = state.write().await;
+        s.malformed_records.add(DataType::Artists, 3);
+        s.malformed_records.add(DataType::Releases, 4);
+    }
+    let trigger = Arc::new(Mutex::new(None::<bool>));
+
+    let (_, health) = health_handler(State((state.clone(), trigger.clone()))).await;
+    assert_eq!(health.0["malformed_records"]["artists"], 3);
+    assert_eq!(health.0["malformed_records"]["labels"], 0);
+    assert_eq!(health.0["malformed_records"]["releases"], 4);
+    assert_eq!(health.0["malformed_records"]["total"], 7);
+
+    let (_, metrics) = metrics_handler(State((state, trigger))).await;
+    assert_eq!(metrics.0["malformed_records_artists"], 3);
+    assert_eq!(metrics.0["malformed_records_masters"], 0);
+    assert_eq!(metrics.0["malformed_records_releases"], 4);
+    assert_eq!(metrics.0["malformed_records_total"], 7);
+    // error_count stays the publish-error counter it always was.
+    assert_eq!(metrics.0["error_count"], 0);
+}

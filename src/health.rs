@@ -72,6 +72,15 @@ async fn health_handler(State((state, _)): State<AppState>) -> (StatusCode, Json
             "releases": state.extraction_progress.releases,
             "total": state.extraction_progress.total(),
         },
+        // Malformed records dropped this run: records that held an XML error and were never
+        // published, whether or not the file was failed for it (DISCOGS_MAX_MALFORMED_RECORDS).
+        "malformed_records": {
+            "artists": state.malformed_records.artists,
+            "labels": state.malformed_records.labels,
+            "masters": state.malformed_records.masters,
+            "releases": state.malformed_records.releases,
+            "total": state.malformed_records.total(),
+        },
         "last_extraction_time": {
             "artists": state.last_extraction_time.get(&crate::types::DataType::Artists).map(|t| t.elapsed().as_secs_f64()),
             "labels": state.last_extraction_time.get(&crate::types::DataType::Labels).map(|t| t.elapsed().as_secs_f64()),
@@ -96,6 +105,11 @@ async fn metrics_handler(State((state, _)): State<AppState>) -> (StatusCode, Jso
         "completed_files": state.completed_files.len(),
         "active_connections": state.active_connections.len(),
         "error_count": state.error_count,
+        "malformed_records_artists": state.malformed_records.artists,
+        "malformed_records_labels": state.malformed_records.labels,
+        "malformed_records_masters": state.malformed_records.masters,
+        "malformed_records_releases": state.malformed_records.releases,
+        "malformed_records_total": state.malformed_records.total(),
     });
 
     (StatusCode::OK, Json(metrics))

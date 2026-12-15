@@ -447,9 +447,9 @@ async fn run_completion_broadcast(files: &[&str], send: std::result::Result<(), 
     let mut publisher = crate::message_queue::MockMessagePublisher::new();
     publisher
         .expect_send_extraction_complete()
-        .withf(move |_version, _started_at, _counts, data_types| data_types == expected.as_slice())
+        .withf(move |_version, _started_at, _counts, _skipped, data_types| data_types == expected.as_slice())
         .times(1)
-        .returning(move |_, _, _, _| send.map_err(anyhow::Error::msg));
+        .returning(move |_, _, _, _, _| send.map_err(anyhow::Error::msg));
     publisher.expect_close().returning(|| Ok(()));
     let publisher: Arc<dyn crate::message_queue::MessagePublisher> = Arc::new(publisher);
 

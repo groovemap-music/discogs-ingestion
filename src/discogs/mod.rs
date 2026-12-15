@@ -67,6 +67,7 @@ pub async fn process_discogs_data(
         s.completed_files.clear();
         s.active_connections.clear();
         s.error_count = 0;
+        s.malformed_records = ExtractionProgress::default();
         s.extraction_status = ExtractionStatus::Running;
     }
 
@@ -180,6 +181,7 @@ pub async fn process_discogs_data(
                     && let Some(dt) = extract_data_type(file_name)
                 {
                     s.extraction_progress.add(dt, file_state.records_extracted);
+                    s.malformed_records.add(dt, file_state.malformed_records);
                 }
             }
         }
@@ -219,28 +221,24 @@ pub async fn process_discogs_data(
             state_marker.complete_processing();
             state_marker.save(&marker_path).await?;
 
-            // Build record counts from the persisted per-file progress. Use data type
-            // names (e.g., "artists") as keys — consistent with the normal completion
-            // path so consumers can look up counts reliably.
-            let mut record_counts = HashMap::new();
-            for (file_name, file_state) in &state_marker.processing_phase.progress_by_file {
-                if let Some(dt) = extract_data_type(file_name) {
-                    record_counts.insert(dt.to_string(), file_state.records_extracted);
-                }
-            }
-
+            // Build the counts from the persisted per-file progress, keyed by data type name
+            // (e.g., "artists") — consistent with the normal completion path.
+            let data_types = extracted_data_types(&data_files);
             let mut sent = false;
-            match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
-                Ok(mq) => {
-                    match mq.send_extraction_complete(&version, processing_started_at, record_counts, &extracted_data_types(&data_files)).await {
-                        Ok(_) => sent = true,
-                        Err(e) => error!("❌ Failed to send extraction_complete message: {}", e),
+            match completion_counts(&state_marker, &data_types) {
+                Err(e) => error!("❌ Not sending extraction_complete: {}", e),
+                Ok(counts) => match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
+                    Ok(mq) => {
+                        match mq.send_extraction_complete(&version, processing_started_at, counts.records, counts.skipped_lines, &data_types).await {
+                            Ok(_) => sent = true,
+                            Err(e) => error!("❌ Failed to send extraction_complete message: {}", e),
+                        }
+                        let _ = mq.close().await;
                     }
-                    let _ = mq.close().await;
-                }
-                Err(e) => {
-                    error!("❌ Failed to connect to AMQP for extraction_complete: {}", e);
-                }
+                    Err(e) => {
+                        error!("❌ Failed to connect to AMQP for extraction_complete: {}", e);
+                    }
+                },
             }
 
             if sent {
@@ -386,32 +384,30 @@ pub async fn process_discogs_data(
             // via pending_files) would report 0. progress_by_file holds the true totals for
             // every completed file — matching the all-files-already-processed early path.
             drop(s); // Release read lock before locking the state marker / async MQ operations
-            let record_counts = {
-                let state_marker = state_marker_arc.lock().await;
-                let mut rc = HashMap::new();
-                for (file_name, file_state) in &state_marker.processing_phase.progress_by_file {
-                    if let Some(dt) = extract_data_type(file_name) {
-                        rc.insert(dt.to_string(), file_state.records_extracted);
-                    }
-                }
-                rc
-            };
+            let data_types = extracted_data_types(&data_files);
+            let counts = completion_counts(&*state_marker_arc.lock().await, &data_types);
 
             // Send extraction_complete to all consumer queues
-            match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
-                Ok(mq) => {
-                    if let Err(e) =
-                        mq.send_extraction_complete(&version, processing_started_at, record_counts, &extracted_data_types(&data_files)).await
-                    {
-                        error!("❌ Failed to send extraction_complete message: {}", e);
-                        success = false;
-                    }
-                    let _ = mq.close().await;
-                }
+            match counts {
                 Err(e) => {
-                    error!("❌ Failed to connect to AMQP for extraction_complete: {}", e);
+                    error!("❌ Not sending extraction_complete: {}", e);
                     success = false;
                 }
+                Ok(counts) => match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
+                    Ok(mq) => {
+                        if let Err(e) =
+                            mq.send_extraction_complete(&version, processing_started_at, counts.records, counts.skipped_lines, &data_types).await
+                        {
+                            error!("❌ Failed to send extraction_complete message: {}", e);
+                            success = false;
+                        }
+                        let _ = mq.close().await;
+                    }
+                    Err(e) => {
+                        error!("❌ Failed to connect to AMQP for extraction_complete: {}", e);
+                        success = false;
+                    }
+                },
             }
         } else {
             drop(s);
@@ -496,7 +492,7 @@ pub async fn process_single_file(
         // rules and no-rules pipelines.
         let (normalized_sender, normalized_receiver) = mpsc::channel::<DataMessage>(config.queue_size);
 
-        let validator_handle = if let Some(rules) = compiled_rules {
+        let summary = if let Some(rules) = compiled_rules {
             let (validated_sender, validated_receiver) = mpsc::channel::<DataMessage>(config.queue_size);
             let rules = rules.clone();
             let discogs_root = config.discogs_root.clone();
@@ -544,7 +540,7 @@ pub async fn process_single_file(
 
             let (parser_result, validator_result, normalizer_result, batcher_result, publisher_result) =
                 tokio::try_join!(parser_handle, handle, normalizer_handle, batcher_handle, publisher_handle)?;
-            let total_count = parser_result?;
+            let summary = parser_result?;
             let report: QualityReport = validator_result?;
             normalizer_result?;
             batcher_result?;
@@ -559,7 +555,7 @@ pub async fn process_single_file(
                 info!("{}", report.format_summary(&version_for_report));
             }
 
-            Some(total_count)
+            summary
         } else {
             // parser -> normalizer (normalize + hash) -> batcher — no validator, but normalization
             // and hashing still happen so consumers receive the same shape as the rules path.
@@ -593,15 +589,40 @@ pub async fn process_single_file(
                 async move { message_publisher(batch_receiver, mq, data_type, state).await }.instrument(span)
             });
 
-            let total_count = parser_handle.await??;
+            let summary = parser_handle.await??;
             normalizer_handle.await??;
             batcher_handle.await??;
             publisher_handle.await??;
 
-            Some(total_count)
+            summary
         };
 
-        let total_count = validator_handle.unwrap_or(0);
+        let total_count = summary.records;
+        let malformed_records = summary.malformed_records;
+
+        // A malformed record is a record that was never published. It is counted for every
+        // file, and past the operator's limit the file is not extracted: announcing it complete
+        // would let a downstream stale-row purge delete the rows those records should have
+        // refreshed. The count and the reason stay in the marker either way.
+        let over_limit = (malformed_records > config.max_malformed_records).then(|| {
+            format!(
+                "{}: {} malformed record(s) skipped (first at decompressed position(s) {:?}), more than DISCOGS_MAX_MALFORMED_RECORDS={}",
+                file_name, malformed_records, summary.first_malformed_positions, config.max_malformed_records
+            )
+        });
+        state.write().await.malformed_records.add(data_type, malformed_records);
+        {
+            let mut marker = state_marker.lock().await;
+            marker.record_malformed_records(file_name, malformed_records, &summary.first_malformed_positions);
+            if let Some(reason) = &over_limit {
+                marker.processing_phase.errors.push(reason.clone());
+                marker.save(&marker_path).await?;
+            }
+        }
+        if let Some(reason) = over_limit {
+            error!("❌ Failing Discogs {} extraction: {}", data_type, reason);
+            anyhow::bail!(reason);
+        }
 
         // Send the file completion message BEFORE marking the file Completed in
         // the state marker. If this AMQP send fails, the marker stays NOT
@@ -610,7 +631,7 @@ pub async fn process_single_file(
         // silently and permanently dropped (the previous "marker first" ordering
         // let an AMQP failure land in the window after the marker was already
         // durably Completed, so a retry would skip the file and never resend).
-        mq.send_file_complete(data_type, file_name, total_count).await?;
+        mq.send_file_complete(data_type, file_name, total_count, malformed_records).await?;
 
         // Now that the completion signal has been durably handed off to the
         // broker, mark the file as completed in the state marker.
@@ -618,7 +639,7 @@ pub async fn process_single_file(
             let mut marker = state_marker.lock().await;
             marker.complete_file_processing(file_name, total_count);
             marker.save(&marker_path).await?;
-            info!("✅ Completed file processing in state marker: {} ({} records)", file_name, total_count);
+            info!("✅ Completed file processing in state marker: {} ({} records, {} malformed skipped)", file_name, total_count, malformed_records);
         }
 
         Ok(total_count)
@@ -750,6 +771,44 @@ pub async fn message_normalizer(mut receiver: mpsc::Receiver<DataMessage>, sende
         }
     }
     Ok(())
+}
+
+/// The per-type counts an `extraction_complete` broadcast carries.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CompletionCounts {
+    /// `record_counts`: records sent, per data type name.
+    pub records: HashMap<String, u64>,
+    /// `skipped_line_counts`: malformed records dropped, per data type name.
+    pub skipped_lines: HashMap<String, u64>,
+}
+
+/// Build the `extraction_complete` counts from the marker's persisted per-file progress.
+///
+/// Uses the persisted progress, not the per-run counters, so types completed in an earlier
+/// session of a resumed run still report their true totals.
+///
+/// Fails when a type in `data_types` has no count or a count of 0. A consumer reads a type's
+/// `extraction_complete` as "every current record has been sent" and purges the rows it did
+/// not see, so announcing 0 records would wipe the whole type. No completed file has 0
+/// records (the parser fails a dump without any), so this only fires on a marker that
+/// recorded such a file before that rule existed, or on a bug; the run then fails instead.
+pub(crate) fn completion_counts(state_marker: &StateMarker, data_types: &[DataType]) -> Result<CompletionCounts> {
+    let mut counts = CompletionCounts::default();
+    for (file_name, file_state) in &state_marker.processing_phase.progress_by_file {
+        if let Some(dt) = extract_data_type(file_name) {
+            counts.records.insert(dt.to_string(), file_state.records_extracted);
+            counts.skipped_lines.insert(dt.to_string(), file_state.malformed_records);
+        }
+    }
+    let empty: Vec<String> = data_types.iter().map(|dt| dt.to_string()).filter(|dt| counts.records.get(dt).copied().unwrap_or(0) == 0).collect();
+    if !empty.is_empty() {
+        anyhow::bail!(
+            "no records were extracted for {} in version {}; a zero count would make consumers purge every row of that type (reprocess the version with force_reprocess)",
+            empty.join(", "),
+            state_marker.current_version
+        );
+    }
+    Ok(counts)
 }
 
 /// The Discogs data types a run extracted, in canonical order, for the `extraction_complete`

@@ -33,6 +33,7 @@ fn test_config(root: &std::path::Path) -> ExtractorConfig {
         state_save_interval: 1000,
         data_quality_rules: None,
         discogs_exchange_prefix: "groovemap-discogs".to_string(),
+        max_malformed_records: 0,
     }
 }
 
@@ -49,7 +50,7 @@ async fn test_process_single_file_mq_setup_called() {
     mock_mq.expect_setup_exchange().withf(|dt| *dt == DataType::Artists).times(1).returning(|_| Ok(()));
     mock_mq.expect_close().times(..).returning(|| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
 
     let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
@@ -89,7 +90,7 @@ async fn test_process_single_file_amqp_failure_at_send_file_complete_leaves_mark
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().times(1).returning(|_, _, _| Err(anyhow::anyhow!("AMQP connection dropped")));
+    mock_mq.expect_send_file_complete().times(1).returning(|_, _, _, _| Err(anyhow::anyhow!("AMQP connection dropped")));
     mock_mq.expect_close().times(..).returning(|| Ok(()));
 
     let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
@@ -125,7 +126,7 @@ async fn test_process_single_file_close_failure_does_not_fail_the_run() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().times(1).returning(|_, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().times(1).returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().times(1).returning(|| Err(anyhow::anyhow!("channel already closed")));
 
     let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
@@ -157,7 +158,7 @@ async fn test_single_file_amqp_failure_clears_active_connection() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().times(1).returning(|_, _, _| Err(anyhow::anyhow!("AMQP connection dropped")));
+    mock_mq.expect_send_file_complete().times(1).returning(|_, _, _, _| Err(anyhow::anyhow!("AMQP connection dropped")));
     // close() must still be called exactly once on the failure path.
     mock_mq.expect_close().times(1).returning(|| Ok(()));
 
@@ -184,7 +185,7 @@ async fn test_single_file_parse_failure_clears_active_connection() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().times(0).returning(|_, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().times(0).returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().times(1).returning(|| Ok(()));
 
     let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
@@ -221,7 +222,7 @@ async fn test_truncated_dump_never_reaches_file_complete() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().times(0).returning(|_, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().times(0).returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().times(..).returning(|| Ok(()));
 
     let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
@@ -397,8 +398,8 @@ async fn test_process_discogs_data_force_reprocess_bypasses_skip() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
-    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
@@ -541,7 +542,7 @@ async fn test_process_discogs_data_all_files_already_processed() {
     mock_dl.expect_take_state_marker().times(1).returning(move || Some(marker.clone()));
 
     let mut mock_mq = MockMessagePublisher::new();
-    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
@@ -715,7 +716,7 @@ async fn test_process_discogs_data_resumed_completion_amqp_failure_stays_retryab
 
     // Phase 2: next cycle, RabbitMQ is back — the broadcast succeeds and finalizes the marker.
     let mut mock_ok = MockMessagePublisher::new();
-    mock_ok.expect_send_extraction_complete().times(1).returning(|_, _, _, _| Ok(()));
+    mock_ok.expect_send_extraction_complete().times(1).returning(|_, _, _, _, _| Ok(()));
     mock_ok.expect_close().returning(|| Ok(()));
     let ok_factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_ok) });
 
@@ -787,7 +788,7 @@ async fn test_process_discogs_data_resumed_record_counts_from_persisted_progress
     let captured: Arc<StdMutex<Option<HashMap<String, u64>>>> = Arc::new(StdMutex::new(None));
     let captured_clone = captured.clone();
     let mut mock_mq = MockMessagePublisher::new();
-    mock_mq.expect_send_extraction_complete().times(1).returning(move |_version, _started, counts, _types| {
+    mock_mq.expect_send_extraction_complete().times(1).returning(move |_version, _started, counts, _skipped, _types| {
         *captured_clone.lock().unwrap() = Some(counts);
         Ok(())
     });
@@ -853,7 +854,7 @@ async fn test_process_discogs_data_all_processed_extraction_complete_send_fails(
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq
         .expect_send_extraction_complete()
-        .returning(|_, _, _, _| Err(anyhow::anyhow!("extraction_complete send failed")));
+        .returning(|_, _, _, _, _| Err(anyhow::anyhow!("extraction_complete send failed")));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
@@ -929,7 +930,7 @@ async fn test_process_single_file_with_rules_no_violations() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
@@ -980,7 +981,7 @@ async fn test_process_single_file_with_rules_and_violations() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
@@ -1032,7 +1033,7 @@ async fn test_process_single_file_without_rules() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
@@ -1077,8 +1078,8 @@ async fn test_process_discogs_data_reprocess_decision() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
-    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
@@ -1125,8 +1126,8 @@ async fn test_process_discogs_data_end_to_end_success() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
-    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
@@ -1184,8 +1185,8 @@ async fn test_process_discogs_data_shutdown_before_files_does_not_finalize() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
-    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
@@ -1236,8 +1237,8 @@ async fn test_process_discogs_data_end_to_end_with_rules() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
-    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
@@ -1300,8 +1301,8 @@ async fn test_process_discogs_data_extraction_complete_failure() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
-    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _| Err(anyhow::anyhow!("AMQP send failed")));
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _, _| Err(anyhow::anyhow!("AMQP send failed")));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
@@ -1371,7 +1372,7 @@ async fn test_process_discogs_data_mq_factory_create_fails_at_extraction_complet
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let factory = Arc::new(CountingMqFactory { publisher: Arc::new(mock_mq), call_count });
@@ -1433,8 +1434,8 @@ async fn test_process_discogs_data_multiple_files() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_setup_exchange().returning(|_| Ok(()));
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
-    mock_mq.expect_send_file_complete().returning(|_, _, _| Ok(()));
-    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_extraction_complete().returning(|_, _, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
@@ -1527,4 +1528,247 @@ async fn test_process_discogs_data_download_failure() {
     let result = process_discogs_data(config, state, shutdown, Arc::new(AtomicBool::new(false)), false, &mut mock_dl, factory, None).await;
 
     assert!(result.is_err());
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Malformed records (F4). A malformed record is dropped and never published. Before the fix
+// the drop was only logged and counted in an OTel counter that exists only with OTLP set:
+// the file still completed with the sent-record count, and file_complete, extraction_complete,
+// the state marker and /metrics never mentioned it. Each test below fails on that behaviour.
+// ──────────────────────────────────────────────────────────────────────────────
+
+const MALFORMED_ARTISTS_FILE: &str = "discogs_20260101_artists.xml.gz";
+
+/// An artists dump of three records whose middle one holds an XML error.
+const ONE_MALFORMED_ARTIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<artists>
+<artist><id>1</id><name>Good One</name></artist>
+<artist><id>2</id><name>Poison</nome></artist>
+<artist><id>3</id><name>Good Three</name></artist>
+</artists>"#;
+
+fn malformed_mock_mq() -> MockMessagePublisher {
+    let mut mock_mq = MockMessagePublisher::new();
+    mock_mq.expect_setup_exchange().returning(|_| Ok(()));
+    mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
+    mock_mq.expect_close().times(..).returning(|| Ok(()));
+    mock_mq
+}
+
+#[tokio::test]
+async fn test_malformed_record_fails_the_file_under_the_default_limit() {
+    let temp_dir = TempDir::new().unwrap();
+    create_gzipped_xml_file(temp_dir.path(), MALFORMED_ARTISTS_FILE, ONE_MALFORMED_ARTIST);
+
+    let config = Arc::new(test_config(temp_dir.path()));
+    assert_eq!(config.max_malformed_records, 0);
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let state_marker = Arc::new(Mutex::new(StateMarker::new("20260101".to_string())));
+    let marker_path = temp_dir.path().join("marker.json");
+
+    let mut mock_mq = malformed_mock_mq();
+    mock_mq.expect_send_file_complete().times(0).returning(|_, _, _, _| Ok(()));
+    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+
+    let result = process_single_file(MALFORMED_ARTISTS_FILE, config, state.clone(), state_marker.clone(), marker_path.clone(), mq, None).await;
+
+    let err = result.expect_err("a file with a malformed record must fail under DISCOGS_MAX_MALFORMED_RECORDS=0");
+    assert!(format!("{err:#}").contains("1 malformed record(s)"), "unexpected error: {err:#}");
+    assert!(format!("{err:#}").contains("DISCOGS_MAX_MALFORMED_RECORDS=0"), "unexpected error: {err:#}");
+
+    // The marker keeps the file pending and says why, in memory and on disk.
+    let saved = StateMarker::load(&marker_path).await.unwrap().expect("the failure must be saved to the marker");
+    for marker in [&*state_marker.lock().await, &saved] {
+        let status = &marker.processing_phase.progress_by_file[MALFORMED_ARTISTS_FILE];
+        assert_ne!(status.status, PhaseStatus::Completed, "a file over the limit must not be marked done");
+        assert_eq!(status.malformed_records, 1);
+        assert_eq!(status.first_malformed_positions.len(), 1);
+        assert_eq!(marker.processing_phase.malformed_records, 1);
+        assert!(
+            marker
+                .processing_phase
+                .errors
+                .iter()
+                .any(|e| e.contains(MALFORMED_ARTISTS_FILE) && e.contains("DISCOGS_MAX_MALFORMED_RECORDS")),
+            "the reason must be recorded in processing_phase.errors: {:?}",
+            marker.processing_phase.errors
+        );
+    }
+
+    let s = state.read().await;
+    assert_eq!(s.malformed_records.artists, 1, "/health and /metrics read this counter");
+    assert!(!s.completed_files.contains(MALFORMED_ARTISTS_FILE));
+}
+
+#[tokio::test]
+async fn test_malformed_records_within_a_raised_limit_are_reported_in_file_complete() {
+    let temp_dir = TempDir::new().unwrap();
+    create_gzipped_xml_file(temp_dir.path(), MALFORMED_ARTISTS_FILE, ONE_MALFORMED_ARTIST);
+
+    let config = Arc::new(ExtractorConfig { max_malformed_records: 1, ..test_config(temp_dir.path()) });
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let state_marker = Arc::new(Mutex::new(StateMarker::new("20260101".to_string())));
+    let marker_path = temp_dir.path().join("marker.json");
+
+    let mut mock_mq = malformed_mock_mq();
+    mock_mq
+        .expect_send_file_complete()
+        .withf(|data_type, file, total_processed, skipped_lines| {
+            *data_type == DataType::Artists && file == MALFORMED_ARTISTS_FILE && *total_processed == 2 && *skipped_lines == 1
+        })
+        .times(1)
+        .returning(|_, _, _, _| Ok(()));
+    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+
+    process_single_file(MALFORMED_ARTISTS_FILE, config, state.clone(), state_marker.clone(), marker_path, mq, None)
+        .await
+        .expect("a malformed count within the operator's limit completes the file");
+
+    let marker = state_marker.lock().await;
+    let status = &marker.processing_phase.progress_by_file[MALFORMED_ARTISTS_FILE];
+    assert_eq!(status.status, PhaseStatus::Completed);
+    assert_eq!((status.records_extracted, status.malformed_records), (2, 1));
+    assert!(marker.processing_phase.errors.is_empty());
+    assert_eq!(state.read().await.malformed_records.artists, 1);
+}
+
+#[tokio::test]
+async fn test_clean_file_reports_zero_skipped_lines() {
+    let temp_dir = TempDir::new().unwrap();
+    write_minimal_artists_gz(&temp_dir.path().join(MALFORMED_ARTISTS_FILE));
+
+    let config = Arc::new(test_config(temp_dir.path()));
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let state_marker = Arc::new(Mutex::new(StateMarker::new("20260101".to_string())));
+    let marker_path = temp_dir.path().join("marker.json");
+
+    let mut mock_mq = malformed_mock_mq();
+    mock_mq
+        .expect_send_file_complete()
+        .withf(|_, _, total, skipped| *total == 1 && *skipped == 0)
+        .times(1)
+        .returning(|_, _, _, _| Ok(()));
+    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+
+    process_single_file(MALFORMED_ARTISTS_FILE, config, state, state_marker, marker_path, mq, None).await.unwrap();
+}
+
+/// Run `process_discogs_data` over `files` (already on disk under `root`) and return the result
+/// and the `(record_counts, skipped_line_counts)` of every extraction_complete it sent.
+#[allow(clippy::type_complexity)]
+async fn run_discogs(
+    config: ExtractorConfig,
+    state: Arc<RwLock<ExtractorState>>,
+    files: &[&str],
+    marker: StateMarker,
+) -> (anyhow::Result<bool>, Vec<(std::collections::HashMap<String, u64>, std::collections::HashMap<String, u64>)>) {
+    use std::sync::Mutex as StdMutex;
+
+    let listed: Vec<S3FileInfo> = files.iter().map(|f| S3FileInfo { name: f.to_string(), size: 1000 }).collect();
+    let names: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+    let mut mock_dl = MockDataSource::new();
+    let listed_clone = listed.clone();
+    mock_dl.expect_list_s3_files().returning(move || Ok(listed_clone.clone()));
+    mock_dl.expect_get_latest_monthly_files().returning(move |_| Ok(listed.clone()));
+    mock_dl.expect_set_state_marker().returning(|_, _| ());
+    mock_dl.expect_download_discogs_data().returning(move || Ok(names.clone()));
+    mock_dl.expect_take_state_marker().times(1).returning(move || Some(marker.clone()));
+
+    let sent = Arc::new(StdMutex::new(Vec::new()));
+    let sent_clone = sent.clone();
+    let mut mock_mq = malformed_mock_mq();
+    mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
+    mock_mq.expect_send_extraction_complete().returning(move |_version, _started, records, skipped, _types| {
+        sent_clone.lock().unwrap().push((records, skipped));
+        Ok(())
+    });
+    let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
+
+    let result = process_discogs_data(
+        Arc::new(config),
+        state,
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+        false,
+        &mut mock_dl,
+        factory,
+        None,
+    )
+    .await;
+    let sent = sent.lock().unwrap().clone();
+    (result, sent)
+}
+
+#[tokio::test]
+async fn test_malformed_record_blocks_extraction_complete_under_the_default_limit() {
+    let temp_dir = TempDir::new().unwrap();
+    create_gzipped_xml_file(temp_dir.path(), MALFORMED_ARTISTS_FILE, ONE_MALFORMED_ARTIST);
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+
+    let (result, sent) =
+        run_discogs(test_config(temp_dir.path()), state.clone(), &[MALFORMED_ARTISTS_FILE], StateMarker::new("20260101".to_string())).await;
+
+    assert!(!result.unwrap(), "the run must report failure");
+    assert!(sent.is_empty(), "no extraction_complete may announce a file that dropped records: {sent:?}");
+    assert_eq!(state.read().await.extraction_status, ExtractionStatus::Failed);
+}
+
+#[tokio::test]
+async fn test_extraction_complete_carries_skipped_line_counts() {
+    let temp_dir = TempDir::new().unwrap();
+    create_gzipped_xml_file(temp_dir.path(), MALFORMED_ARTISTS_FILE, ONE_MALFORMED_ARTIST);
+    let labels = "discogs_20260101_labels.xml.gz";
+    create_gzipped_xml_file(temp_dir.path(), labels, "<labels><label><id>1</id><name>L</name></label></labels>");
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let config = ExtractorConfig { max_malformed_records: 1, ..test_config(temp_dir.path()) };
+
+    let (result, sent) = run_discogs(config, state.clone(), &[MALFORMED_ARTISTS_FILE, labels], StateMarker::new("20260101".to_string())).await;
+
+    assert!(result.unwrap());
+    assert_eq!(sent.len(), 1);
+    let (records, skipped) = &sent[0];
+    assert_eq!(records.get("artists").copied(), Some(2));
+    assert_eq!(records.get("labels").copied(), Some(1));
+    assert_eq!(skipped.get("artists").copied(), Some(1), "skipped_line_counts must carry the dropped artist");
+    assert_eq!(skipped.get("labels").copied(), Some(0));
+}
+
+#[tokio::test]
+async fn test_resumed_extraction_complete_carries_persisted_skipped_line_counts() {
+    // All files completed in an earlier session: the counts come from the marker, and /health
+    // is rehydrated from it too.
+    let temp_dir = TempDir::new().unwrap();
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_processing(1);
+    marker.start_file_processing(MALFORMED_ARTISTS_FILE);
+    marker.record_malformed_records(MALFORMED_ARTISTS_FILE, 3, &[10, 20, 30]);
+    marker.complete_file_processing(MALFORMED_ARTISTS_FILE, 1000);
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+
+    let config = ExtractorConfig { max_malformed_records: 5, ..test_config(temp_dir.path()) };
+    let (result, sent) = run_discogs(config, state.clone(), &[MALFORMED_ARTISTS_FILE], marker).await;
+
+    assert!(result.unwrap());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0.get("artists").copied(), Some(1000));
+    assert_eq!(sent[0].1.get("artists").copied(), Some(3));
+}
+
+#[tokio::test]
+async fn test_extraction_complete_is_never_sent_with_a_zero_count() {
+    // A marker written before empty dumps failed can hold a completed file with 0 records.
+    // Announcing artists=0 would make consumers purge every artist row, so the run fails
+    // instead and says how to recover.
+    let temp_dir = TempDir::new().unwrap();
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_processing(1);
+    marker.start_file_processing(MALFORMED_ARTISTS_FILE);
+    marker.complete_file_processing(MALFORMED_ARTISTS_FILE, 0);
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+
+    let (result, sent) = run_discogs(test_config(temp_dir.path()), state.clone(), &[MALFORMED_ARTISTS_FILE], marker).await;
+
+    assert!(!result.unwrap(), "the run must report failure");
+    assert!(sent.is_empty(), "extraction_complete must not carry a zero count: {sent:?}");
+    assert_eq!(state.read().await.extraction_status, ExtractionStatus::Failed);
 }

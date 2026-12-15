@@ -38,12 +38,42 @@ so no `file_complete` is sent and the state marker does not mark it Completed, w
 - the dump yields no records
 
 Gzip files with several members (from `pigz` or `cat a.gz b.gz`) are read to the end.
-Inside the root element, up to 100 malformed records per file are skipped and logged.
-A malformed record is dropped whole, and parsing resumes at the next record directly
-inside the root element. Elements with the record's name nested inside it, such as a
-label's `<sublabels><label>`, are never taken for records. An end tag that matches no
-open element is read as the end of the innermost one, but it never ends the root
-element: only the root's own end tag (`</artists>`, `</labels>` and so on) does that.
+Inside the root element, a malformed record is dropped whole, and parsing resumes at the
+next record directly inside the root element. Elements with the record's name nested
+inside it, such as a label's `<sublabels><label>`, are never taken for records. An end tag
+that matches no open element is read as the end of the innermost one, but it never ends
+the root element: only the root's own end tag (`</artists>`, `</labels>` and so on) does
+that.
+
+## Malformed records
+
+A malformed record is never published, but it is not silent. The parser reads the whole
+file and counts its malformed records, one per record however many errors it holds. An
+XML error between records counts as one too, since the parser cannot tell a stray tag from
+a record whose start tag it could not read. The first five are each logged at `warning`
+with their decompressed byte position and the error, followed by a `warning` summary with
+the count and those positions. The count is also reported:
+
+- in the [state marker](state-marker-system.md), per file as `malformed_records` and
+  `first_malformed_positions` under `processing_phase.progress_by_file`, and in total as
+  `processing_phase.malformed_records`;
+- on `GET /health` as `malformed_records` per entity, and on `GET /metrics` as
+  `malformed_records_<entity>` and `malformed_records_total`;
+- in `file_complete` as `skipped_lines`, and in `extraction_complete` as
+  `skipped_line_counts` per entity, beside `total_processed` and `record_counts`. The
+  names are shared with the MusicBrainz producer, whose unit is an unparsable dump line,
+  so consumers read one shape from both sources (see the
+  [event contract](../contracts/catalog-events/README.md)).
+
+A file with more malformed records than `DISCOGS_MAX_MALFORMED_RECORDS` (default `0`)
+fails. It publishes no `file_complete`, is not marked Completed, records the reason in
+`processing_phase.errors`, and the version publishes no `extraction_complete`, so the run
+reports failure. This matters because consumers purge the rows an extraction did not
+refresh once `extraction_complete` arrives: a dropped record would otherwise become a
+deleted row downstream. Raise the limit only after deciding those records may be lost; the
+count is still published with the completion events. For the same reason
+`extraction_complete` is never sent with a zero or missing count for a type it covers;
+that run fails instead, and reprocessing the version with `force_reprocess` repairs it.
 
 ## One-shot local smoke input
 

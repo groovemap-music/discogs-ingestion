@@ -16,6 +16,12 @@ DEFINITION_PATH = EVENTS_ROOT / "definitions" / "discogs.json"
 CONTRACT_ROOT = EVENTS_ROOT / "v1"
 SCHEMA_PATH = CONTRACT_ROOT / "schemas" / "event.schema.json"
 SOURCE = "discogs"
+# Additive v1 fields on the control events: the malformed records a file dropped, on
+# file_complete, and the same count per entity type, on extraction_complete. The names are
+# shared with the MusicBrainz producer (whose unit is an unparsable dump line), so a consumer
+# reads one shape from both sources.
+SKIPPED_LINES_FIELD = "skipped_lines"
+SKIPPED_LINE_COUNTS_FIELD = "skipped_line_counts"
 
 # The vocabularies are vendored verbatim from the design repository (see
 # contracts/catalog-events/README.md); they are never generated or rewritten here.
@@ -73,6 +79,8 @@ def render_rust(manifest: dict[str, Any]) -> str:
 pub const CONTRACT_NAME: &str = {json.dumps(manifest["contract"])};
 pub const CONTRACT_VERSION: u32 = {manifest["version"]};
 pub const SOURCE: &str = {json.dumps(SOURCE)};
+pub const SKIPPED_LINES_FIELD: &str = {json.dumps(SKIPPED_LINES_FIELD)};
+pub const SKIPPED_LINE_COUNTS_FIELD: &str = {json.dumps(SKIPPED_LINE_COUNTS_FIELD)};
 pub const AMQP_EXCHANGE_TYPE: &str = {json.dumps(manifest["exchange"]["kind"])};
 pub const EXCHANGE_PREFIX_ENV: &str = {json.dumps(source["exchange_prefix_env"])};
 pub const DEFAULT_EXCHANGE_PREFIX: &str = {json.dumps(source["default_exchange_prefix"])};
@@ -90,6 +98,8 @@ from os import getenv
 CONTRACT_NAME = {json.dumps(manifest["contract"])}
 CONTRACT_VERSION = {manifest["version"]}
 SOURCE = {json.dumps(SOURCE)}
+SKIPPED_LINES_FIELD = {json.dumps(SKIPPED_LINES_FIELD)}
+SKIPPED_LINE_COUNTS_FIELD = {json.dumps(SKIPPED_LINE_COUNTS_FIELD)}
 AMQP_EXCHANGE_TYPE = {json.dumps(manifest["exchange"]["kind"])}
 ENTITY_TYPES = {json.dumps(source["entities"])}
 CONSUMERS = {json.dumps(sorted(manifest["consumers"]))}
@@ -126,17 +136,35 @@ def render_all() -> dict[Path, str]:
         ROOT / "src" / "generated" / "catalog_contract.rs": render_rust(manifest),
         CONTRACT_ROOT / "fixtures" / "file-complete.json": json_text({
             "type": "file_complete", "data_type": "artists", "file": "contract-artists.xml.gz",
-            "timestamp": "2000-01-01T00:00:00Z", "total_processed": 1,
+            "timestamp": "2000-01-01T00:00:00Z", "total_processed": 1, SKIPPED_LINES_FIELD: 0,
         }),
         CONTRACT_ROOT / "fixtures" / "extraction-complete.json": json_text({
             "type": "extraction_complete", "version": "contract-fixture",
             "started_at": "2000-01-01T00:00:00Z", "timestamp": "2000-01-01T00:00:01Z",
-            "record_counts": {"artists": 1},
+            "record_counts": {"artists": 1}, SKIPPED_LINE_COUNTS_FIELD: {"artists": 0},
         }),
     }
     for name, payload in definition["fixture_payloads"].items():
         rendered[CONTRACT_ROOT / "fixtures" / f"{SOURCE}-{name}.data.json"] = fixture(name, payload)
     return rendered
+
+
+def schema_errors() -> list[str]:
+    """Check the hand-maintained event schema still declares the additive control fields.
+
+    The control schemas reject unknown properties, so a field the producer sends must be
+    declared; it must also stay optional, since a message published before it existed has
+    none and must still validate.
+    """
+    errors: list[str] = []
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    for event, field in (("file_complete", SKIPPED_LINES_FIELD), ("extraction_complete", SKIPPED_LINE_COUNTS_FIELD)):
+        definition = schema["$defs"][event]
+        if field not in definition["properties"]:
+            errors.append(f"{event} events do not declare {field}")
+        if field in definition["required"]:
+            errors.append(f"{field} must stay optional so the change is additive within v1")
+    return errors
 
 
 def vendored_vocab_errors() -> list[str]:
@@ -204,6 +232,11 @@ def main() -> int:
     if stale:
         sys.stderr.write("stale Discogs contract artifacts:\n")
         sys.stderr.write("".join(f"  {path.relative_to(ROOT)}\n" for path in stale))
+        return 1
+    errors = schema_errors()
+    if errors:
+        sys.stderr.write("the event schema is out of date:\n")
+        sys.stderr.write("".join(f"  {error}\n" for error in errors))
         return 1
     vocab_errors = vendored_vocab_errors()
     if vocab_errors:

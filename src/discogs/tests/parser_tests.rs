@@ -26,7 +26,7 @@ async fn test_parse_simple_xml() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -74,7 +74,7 @@ async fn test_parse_release_with_artists() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Releases, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -143,7 +143,7 @@ async fn test_parse_artist_with_members() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -200,7 +200,7 @@ async fn test_parse_label_with_sublabels() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Labels, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -364,7 +364,7 @@ async fn test_parse_master_with_artists() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Masters, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -405,7 +405,7 @@ async fn test_parse_self_closing_target_element() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -433,7 +433,7 @@ async fn test_parse_with_entity_references() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -463,7 +463,7 @@ async fn test_parse_with_numeric_character_references() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -496,7 +496,7 @@ async fn test_parse_with_unknown_entity_reference() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -528,7 +528,7 @@ async fn test_parse_attribute_entity_references() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Releases, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -560,7 +560,7 @@ async fn test_parse_attribute_numeric_and_mixed_entity_references() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Releases, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -589,7 +589,7 @@ async fn test_parse_self_closing_target_attribute_entity_references() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -625,7 +625,7 @@ async fn test_parse_self_closing_child_element() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
 
@@ -661,7 +661,7 @@ async fn test_parse_receiver_dropped() {
 
     // Should return Ok (breaks early) with a partial count
     assert!(result.is_ok());
-    let count = result.unwrap();
+    let count = result.unwrap().records;
     assert!(count < 100, "Should have stopped early due to dropped receiver, got {}", count);
 }
 
@@ -683,7 +683,7 @@ async fn test_raw_xml_capture() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::with_options(DataType::Artists, sender, true);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
     let msg = receiver.recv().await.unwrap();
@@ -711,7 +711,7 @@ async fn test_raw_xml_not_captured_by_default() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
     let msg = receiver.recv().await.unwrap();
@@ -855,7 +855,7 @@ async fn test_reconstruct_xml_self_closing_target() {
 
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::with_options(DataType::Artists, sender, true);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
     let msg = receiver.recv().await.unwrap();
@@ -907,7 +907,7 @@ async fn test_invalid_utf8_text_kept_lossily() {
     let temp_file = gzip_bytes_to_temp(&raw);
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
     let message = receiver.recv().await.unwrap();
@@ -932,7 +932,7 @@ async fn test_invalid_utf8_in_multiple_fields_all_preserved() {
     let temp_file = gzip_bytes_to_temp(&raw);
     let (sender, mut receiver) = mpsc::channel(10);
     let parser = XmlParser::new(DataType::Artists, sender);
-    let count = parser.parse_file(temp_file.path()).await.unwrap();
+    let count = parser.parse_file(temp_file.path()).await.unwrap().records;
 
     assert_eq!(count, 1);
     let message = receiver.recv().await.unwrap();

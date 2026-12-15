@@ -17,6 +17,13 @@ pub struct ExtractorConfig {
     pub state_save_interval: usize,
     pub data_quality_rules: Option<PathBuf>,
     pub discogs_exchange_prefix: String,
+    /// The most malformed records one dump file may have and still count as extracted
+    /// (`DISCOGS_MAX_MALFORMED_RECORDS`). A file with more fails: no `file_complete`, not
+    /// marked done, and no `extraction_complete`, so a downstream stale-row purge never
+    /// treats the dropped records as deleted. The default, 0, fails a file on its first
+    /// malformed record.
+    #[serde(default)]
+    pub max_malformed_records: u64,
 }
 
 impl Default for ExtractorConfig {
@@ -33,6 +40,7 @@ impl Default for ExtractorConfig {
             state_save_interval: 5000,
             data_quality_rules: None,
             discogs_exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
+            max_malformed_records: 0,
         }
     }
 }
@@ -81,6 +89,10 @@ impl ExtractorConfig {
 
         let discogs_exchange_prefix = std::env::var("DISCOGS_EXCHANGE_PREFIX").unwrap_or_else(|_| DEFAULT_EXCHANGE_PREFIX.to_string());
 
+        // Like the other numbers, an unparsable value falls back to the default. Here that is
+        // also the strictest limit, so a typo fails files loudly instead of hiding lost records.
+        let max_malformed_records = std::env::var("DISCOGS_MAX_MALFORMED_RECORDS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+
         let health_port = std::env::var("HEALTH_PORT").unwrap_or_else(|_| "8000".to_string()).parse::<u16>().unwrap_or(8000);
         let queue_size = std::env::var("QUEUE_SIZE").unwrap_or_else(|_| "5000".to_string()).parse::<usize>().unwrap_or(5000).max(1);
         let progress_log_interval =
@@ -99,6 +111,7 @@ impl ExtractorConfig {
             state_save_interval,
             data_quality_rules,
             discogs_exchange_prefix,
+            max_malformed_records,
         })
     }
 }
