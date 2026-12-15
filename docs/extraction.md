@@ -121,6 +121,10 @@ The directory is a complete four-type dump: `manifest-artists.json`, `manifest-l
 stamped `20000101`. Four `--local-manifest` runs, one per manifest, finish one whole dump
 with exactly one `extraction_complete` per type; see `contracts/extractor-smoke/README.md`.
 
+`just smoke` automates this against a disposable RabbitMQ: it binds a queue to each of the four
+exchanges, runs the four manifests, prints the events each queue received and fails unless they
+match the fixture and carry one `extraction_complete` each.
+
 ## The canonical `media` block
 
 Normalization attaches a `media` block to every `releases` record, alongside the raw
