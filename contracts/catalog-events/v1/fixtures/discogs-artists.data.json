@@ -1,4 +1,5 @@
 {
+  "dump_version": "contract-fixture",
   "id": "contract-discogs-artists",
   "name": "Contract Artist",
   "sha256": "",

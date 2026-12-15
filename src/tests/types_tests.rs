@@ -103,7 +103,13 @@ fn test_extraction_progress_default() {
 
 #[test]
 fn test_message_serialization() {
-    let data_msg = DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data: serde_json::json!({"test": "value"}), raw_xml: None };
+    let data_msg = DataMessage {
+        id: "123".to_string(),
+        sha256: "abc".to_string(),
+        data: serde_json::json!({"test": "value"}),
+        dump_version: String::new(),
+        raw_xml: None,
+    };
 
     let serialized = serde_json::to_string(&data_msg).unwrap();
     let deserialized: DataMessage = serde_json::from_str(&serialized).unwrap();
@@ -123,7 +129,8 @@ fn test_file_complete_message() {
 
 #[test]
 fn test_message_enum_data() {
-    let data_msg = DataMessage { id: "1".to_string(), sha256: "hash".to_string(), data: serde_json::json!({}), raw_xml: None };
+    let data_msg =
+        DataMessage { id: "1".to_string(), sha256: "hash".to_string(), data: serde_json::json!({}), dump_version: String::new(), raw_xml: None };
 
     let message = Message::Data(data_msg);
     match message {

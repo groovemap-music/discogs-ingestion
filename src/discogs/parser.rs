@@ -271,7 +271,7 @@ impl XmlParser {
                             } else {
                                 None
                             };
-                            let message = DataMessage { id, sha256: String::new(), data: record.clone(), raw_xml };
+                            let message = DataMessage { id, sha256: String::new(), dump_version: String::new(), data: record.clone(), raw_xml };
 
                             if self.sender.send(message).await.is_err() {
                                 warn!("⚠️ Receiver dropped, stopping parsing");
@@ -323,7 +323,8 @@ impl XmlParser {
                                 } else {
                                     None
                                 };
-                                let message = DataMessage { id: id.clone(), sha256: String::new(), data: final_value, raw_xml };
+                                let message =
+                                    DataMessage { id: id.clone(), sha256: String::new(), dump_version: String::new(), data: final_value, raw_xml };
 
                                 if self.sender.send(message).await.is_err() {
                                     warn!("⚠️ Receiver dropped, stopping parsing");
