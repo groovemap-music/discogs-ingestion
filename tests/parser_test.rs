@@ -749,6 +749,199 @@ async fn test_parse_aborts_past_error_budget() {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
+// Resynchronising after a malformed record (F3). A record is a target element directly
+// inside the root. Discogs nests elements of the record's own name inside records
+// (`<sublabels><label id="..">`, `<parentLabel>`), so after an error the parser must
+// keep the real element depth and resume only on a record at depth 2. Before the fix it
+// resumed on the next `<label>` at any depth: it published a sublabel as a top-level
+// label and silently dropped every label after it, and the file still completed.
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Parse `xml` as a dump of `data_type` and return the result and every published record.
+async fn parse_records(data_type: DataType, xml: &str) -> (anyhow::Result<u64>, Vec<extractor::types::DataMessage>) {
+    let temp_file = gzip_to_temp_file(xml);
+    let (sender, mut receiver) = mpsc::channel(64);
+    let drain = tokio::spawn(async move {
+        let mut records = Vec::new();
+        while let Some(message) = receiver.recv().await {
+            records.push(message);
+        }
+        records
+    });
+    let result = XmlParser::new(data_type, sender).parse_file(temp_file.path()).await;
+    let records = drain.await.unwrap();
+    (result, records)
+}
+
+fn ids(records: &[extractor::types::DataMessage]) -> Vec<&str> {
+    records.iter().map(|r| r.id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn test_malformed_label_with_sublabels_resyncs_on_next_top_level_label() {
+    // The scenario from the F3 evidence: label 2 has a misspelt end tag and carries a
+    // sublabel. Labels 3, 4 and 5 are valid and must all be published.
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<labels>
+<label><id>1</id><name>Good One</name><sublabels><label id="900">Sub Of One</label></sublabels></label>
+<label><id>2</id><name>Poison</nome><sublabels><label id="901">Sub Of Poison</label></sublabels></label>
+<label><id>3</id><name>Good Three</name><parentLabel id="1">Good One</parentLabel></label>
+<label><id>4</id><name>Good Four</name><sublabels><label id="902">Sub Of Four</label><label id="903">Other Sub Of Four</label></sublabels></label>
+<label><id>5</id><name>Good Five</name></label>
+</labels>"#;
+
+    let (result, records) = parse_records(DataType::Labels, xml).await;
+
+    assert_eq!(result.expect("one malformed label must not fail the file"), 4);
+    assert_eq!(ids(&records), ["1", "3", "4", "5"], "the sublabel must not be published as a label, and no valid label may be lost");
+    for record in &records {
+        assert!(record.data.get("@id").is_none() && record.data.get("#text").is_none(), "a sublabel leaked out as a record: {:?}", record.data);
+    }
+    assert_eq!(records[2].data["name"], "Good Four");
+    assert_eq!(records[2].data["sublabels"]["label"][1]["@id"], "903", "records after the malformed one keep their nested labels");
+}
+
+#[tokio::test]
+async fn test_malformed_record_matches_control_file() {
+    // The same file without the typo parses to Ok(5); with it, only the malformed label goes.
+    let control = r#"<labels>
+<label><id>1</id><name>One</name></label>
+<label><id>2</id><name>Two</name><sublabels><label id="901">Sub</label></sublabels></label>
+<label><id>3</id><name>Three</name></label>
+<label><id>4</id><name>Four</name></label>
+<label><id>5</id><name>Five</name></label>
+</labels>"#;
+    let (result, records) = parse_records(DataType::Labels, control).await;
+    assert_eq!(result.unwrap(), 5);
+    assert_eq!(ids(&records), ["1", "2", "3", "4", "5"]);
+
+    let (result, records) = parse_records(DataType::Labels, &control.replace("<name>Two</name>", "<name>Two</nome>")).await;
+    assert_eq!(result.unwrap(), 4);
+    assert_eq!(ids(&records), ["1", "3", "4", "5"]);
+}
+
+#[tokio::test]
+async fn test_malformed_nested_label_drops_only_its_record() {
+    // The error is inside the nested sublabel; the outer record goes, the rest stay.
+    let xml = r#"<labels>
+<label><id>1</id><name>One</name></label>
+<label><id>2</id><name>Two</name><sublabels><label id="901">Sub</labl><label id="902">Sub 2</label></sublabels></label>
+<label><id>3</id><name>Three</name><sublabels><label id="903">Sub 3</label></sublabels></label>
+</labels>"#;
+    let (result, records) = parse_records(DataType::Labels, xml).await;
+    assert_eq!(result.unwrap(), 2);
+    assert_eq!(ids(&records), ["1", "3"]);
+}
+
+#[tokio::test]
+async fn test_unclosed_child_mid_file_resyncs_on_next_record() {
+    // `</artist>` arrives while `<name>` is still open. The end tag closes the record, so
+    // the records after it are still directly inside the root.
+    let xml = r#"<artists>
+<artist><id>1</id><name>One</name></artist>
+<artist><id>2</id><name>Unclosed</artist>
+<artist><id>3</id><name>Three</name></artist>
+<artist><id>4</id><name>Four</name></artist>
+</artists>"#;
+    let (result, records) = parse_records(DataType::Artists, xml).await;
+    assert_eq!(result.unwrap(), 3);
+    assert_eq!(ids(&records), ["1", "3", "4"]);
+}
+
+#[tokio::test]
+async fn test_unclosed_child_with_nested_label_resyncs_on_next_top_level_label() {
+    // `<name>` never closes, and a nested `<label>` follows before the record ends.
+    let xml = r#"<labels>
+<label><id>1</id><name>One</name></label>
+<label><id>2</id><name>Unclosed<sublabels><label id="901">Sub</label></sublabels></label>
+<label><id>3</id><name>Three</name></label>
+</labels>"#;
+    let (result, records) = parse_records(DataType::Labels, xml).await;
+    assert_eq!(result.unwrap(), 2);
+    assert_eq!(ids(&records), ["1", "3"]);
+}
+
+#[tokio::test]
+async fn test_stray_end_tag_between_records_does_not_close_the_root() {
+    // An end tag that matches nothing open is skipped. It must not close `<labels>`, or
+    // the records after it would be lost and the complete dump reported as broken.
+    let xml = r#"<labels>
+<label><id>1</id><name>One</name></label>
+</label>
+<label><id>2</id><name>Two</name></label>
+<label><id>3</id><name>Three</name></label>
+</labels>"#;
+    let (result, records) = parse_records(DataType::Labels, xml).await;
+    assert_eq!(result.unwrap(), 3);
+    assert_eq!(ids(&records), ["1", "2", "3"]);
+}
+
+#[tokio::test]
+async fn test_stray_end_tag_inside_record_drops_only_that_record() {
+    // `</nam>` matches nothing open. It ends label 2 early; the record's real `</label>`
+    // then matches nothing either and must not close the root.
+    let xml = r#"<labels>
+<label><id>1</id><name>One</name></label>
+<label><id>2</id><name>Two</name></nam></label>
+<label><id>3</id><name>Three</name></label>
+</labels>"#;
+    let (result, records) = parse_records(DataType::Labels, xml).await;
+    assert_eq!(result.unwrap(), 2);
+    assert_eq!(ids(&records), ["1", "3"]);
+}
+
+#[tokio::test]
+async fn test_misspelt_record_end_tag_resyncs_on_next_record() {
+    let xml = r#"<labels>
+<label><id>1</id><name>One</name></label>
+<label><id>2</id><name>Two</name></lable>
+<label><id>3</id><name>Three</name></label>
+</labels>"#;
+    let (result, records) = parse_records(DataType::Labels, xml).await;
+    assert_eq!(result.unwrap(), 2);
+    assert_eq!(ids(&records), ["1", "3"]);
+}
+
+#[tokio::test]
+async fn test_malformed_record_errors_count_once_per_record() {
+    // A record with several bad end tags uses one unit of the budget, so exactly the
+    // budget's worth of such records still completes and one more fails the file.
+    fn dump(bad: usize) -> String {
+        let mut xml = String::from("<labels>\n<label><id>0</id><name>Good</name></label>\n");
+        for i in 1..=bad {
+            xml.push_str(&format!(
+                "<label><id>{i}</id><name>Bad</nome><profile>p</profle><sublabels><label id=\"9{i}\">S</label></sublabels></label>\n"
+            ));
+        }
+        xml.push_str("</labels>");
+        xml
+    }
+    let (result, records) = parse_records(DataType::Labels, &dump(100)).await;
+    assert_eq!(result.expect("100 malformed records are within the budget"), 1);
+    assert_eq!(ids(&records), ["0"]);
+
+    let (result, _) = parse_records(DataType::Labels, &dump(101)).await;
+    let err = result.expect_err("101 malformed records exceed the budget");
+    assert!(format!("{err:#}").contains("malformed-record budget"), "unexpected error: {err:#}");
+}
+
+#[tokio::test]
+async fn test_end_tag_after_root_closed_fails() {
+    let xml = "<labels><label><id>1</id></label></labels></labels>";
+    let (result, _) = parse_records(DataType::Labels, xml).await;
+    let err = result.expect_err("an end tag after the root closed is not a whole dump");
+    assert!(format!("{err:#}").contains("outside the <labels> root element"), "unexpected error: {err:#}");
+}
+
+#[tokio::test]
+async fn test_truncated_while_skipping_malformed_record_fails() {
+    let xml = "<labels>\n<label><id>1</id><name>One</name></label>\n<label><id>2</id><name>Two</nome><sublabels><label id=\"9\">";
+    let (result, _) = parse_records(DataType::Labels, xml).await;
+    let err = result.expect_err("input that ends inside a skipped record is truncated");
+    assert!(format!("{err:#}").contains("truncated"), "unexpected error: {err:#}");
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
 // Whole-file integrity (F2): `Ok` from parse_file means the whole dump was read.
 // Each case below returned `Ok` with a partial or zero count before the fix, and the
 // pipeline then sent file_complete for it.

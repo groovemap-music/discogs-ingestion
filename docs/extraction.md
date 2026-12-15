@@ -39,6 +39,11 @@ so no `file_complete` is sent and the state marker does not mark it Completed, w
 
 Gzip files with several members (from `pigz` or `cat a.gz b.gz`) are read to the end.
 Inside the root element, up to 100 malformed records per file are skipped and logged.
+A malformed record is dropped whole, and parsing resumes at the next record directly
+inside the root element. Elements with the record's name nested inside it, such as a
+label's `<sublabels><label>`, are never taken for records. An end tag that matches no
+open element is read as the end of the innermost one, but it never ends the root
+element: only the root's own end tag (`</artists>`, `</labels>` and so on) does that.
 
 ## One-shot local smoke input
 
