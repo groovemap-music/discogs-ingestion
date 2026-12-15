@@ -3,6 +3,7 @@
     "graphinator",
     "tableinator"
   ],
+  "fixture_dump_version": "contract-fixture",
   "fixture_payloads": {
     "artists": {
       "name": "Contract Artist"

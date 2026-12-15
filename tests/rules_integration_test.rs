@@ -106,7 +106,8 @@ fn test_flagged_record_storage() {
 
 #[test]
 fn test_pipeline_without_rules_unchanged() {
-    let message = DataMessage { id: "1".to_string(), sha256: "abc".to_string(), data: json!({"name": "test"}), raw_xml: None };
+    let message =
+        DataMessage { id: "1".to_string(), sha256: "abc".to_string(), data: json!({"name": "test"}), dump_version: String::new(), raw_xml: None };
     let serialized = serde_json::to_string(&message).unwrap();
     assert!(!serialized.contains("raw_xml"));
 }
@@ -340,15 +341,23 @@ rules:
         id: "1".to_string(),
         sha256: "aaa".to_string(),
         data: json!({"@id": "1", "profile": "no name"}),
+        dump_version: String::new(),
         raw_xml: Some(b"<artist id=\"1\"><profile>no name</profile></artist>".to_vec()),
     };
     let good1 = DataMessage {
         id: "2".to_string(),
         sha256: "bbb".to_string(),
         data: json!({"@id": "2", "name": "Artist Two"}),
+        dump_version: String::new(),
         raw_xml: Some(b"<artist id=\"2\"><name>Artist Two</name></artist>".to_vec()),
     };
-    let good2 = DataMessage { id: "3".to_string(), sha256: "ccc".to_string(), data: json!({"@id": "3", "name": "Artist Three"}), raw_xml: None };
+    let good2 = DataMessage {
+        id: "3".to_string(),
+        sha256: "ccc".to_string(),
+        data: json!({"@id": "3", "name": "Artist Three"}),
+        dump_version: String::new(),
+        raw_xml: None,
+    };
 
     in_tx.send(bad).await.unwrap();
     in_tx.send(good1).await.unwrap();
@@ -410,7 +419,13 @@ rules:
         async move { message_validator(in_rx, out_tx, rules, "releases", &root, "20260301").await }
     });
 
-    let msg = DataMessage { id: "1".to_string(), sha256: "aaa".to_string(), data: json!({"@id": "1", "year": "1990"}), raw_xml: None };
+    let msg = DataMessage {
+        id: "1".to_string(),
+        sha256: "aaa".to_string(),
+        data: json!({"@id": "1", "year": "1990"}),
+        dump_version: String::new(),
+        raw_xml: None,
+    };
     in_tx.send(msg).await.unwrap();
     drop(in_tx);
 
@@ -454,7 +469,13 @@ rules:
         async move { message_validator(in_rx, out_tx, rules, "artists", &root, "20260301").await }
     });
 
-    let msg = DataMessage { id: "1".to_string(), sha256: "aaa".to_string(), data: json!({"@id": "1", "name": "Test"}), raw_xml: None };
+    let msg = DataMessage {
+        id: "1".to_string(),
+        sha256: "aaa".to_string(),
+        data: json!({"@id": "1", "name": "Test"}),
+        dump_version: String::new(),
+        raw_xml: None,
+    };
     in_tx.send(msg).await.unwrap();
     drop(in_tx);
 

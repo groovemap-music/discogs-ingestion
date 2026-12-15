@@ -130,6 +130,13 @@ pub fn calculate_content_hash(data: &serde_json::Value) -> String {
 pub struct DataMessage {
     pub id: String,
     pub sha256: String,
+    /// The Discogs dump version (YYYYMMDD) this record was extracted from: the same value the
+    /// run's `extraction_complete` message carries as `version`. Deliberately outside the
+    /// `sha256` content hash, so a record that is unchanged between dumps keeps its hash.
+    /// Optional on the wire, as the v1 contract declares it: a record published before the field
+    /// existed reads back with it empty, and an empty value is never written.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dump_version: String,
     #[serde(flatten)]
     pub data: serde_json::Value,
     /// Raw XML fragment for data quality inspection; never serialized to AMQP
