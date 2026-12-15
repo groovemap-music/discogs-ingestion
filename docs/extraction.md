@@ -17,9 +17,12 @@ flowchart TD
 ```
 
 The default data root is `/discogs-data`. `PERIODIC_CHECK_DAYS` controls subsequent
-checks; `DISCOGS_EXCHANGE_PREFIX` defaults to `groovemap-discogs`. `--force-reprocess`
-forces the startup run, while `POST /trigger` accepts an optional JSON
-`force_reprocess` boolean for a running service. Manual triggers and shutdown remain
+checks. A failed initial run exits non-zero; a failed later check (periodic or triggered)
+keeps the service up, reports `extraction_status: failed` with `503` on `/health`, and is
+retried after 5 minutes, then with the wait doubling up to 6 hours until a check succeeds.
+A retry repeats the failed check's `force_reprocess` flag. `DISCOGS_EXCHANGE_PREFIX`
+defaults to `groovemap-discogs`. `--force-reprocess` forces the startup run, while
+`POST /trigger` accepts an optional JSON `force_reprocess` boolean for a running service. Manual triggers and shutdown remain
 local to this service. No MusicBrainz health endpoint, ordering rule, or shared lock
 participates in a run.
 

@@ -26,8 +26,8 @@ use tracing::{Instrument, debug, error, info, warn};
 use crate::config::ExtractorConfig;
 use crate::message_queue::MessagePublisher;
 use crate::runtime::{
-    BatcherConfig, ExtractionStatus, ExtractorState, MessageQueueFactory, initial_run_outcome, message_batcher, message_publisher, progress_reporter,
-    reset_status_after_failed_check, spawn_shutdown_flag_monitor, wait_for_trigger,
+    BatcherConfig, CheckSchedule, ExtractionStatus, ExtractorState, MessageQueueFactory, initial_run_outcome, message_batcher, message_publisher,
+    progress_reporter, reset_status_after_failed_check, spawn_shutdown_flag_monitor, wait_for_trigger,
 };
 use crate::state_marker::{PhaseStatus, ProcessingDecision, StateMarker};
 use crate::telemetry;
@@ -893,20 +893,68 @@ pub async fn run_extraction_loop(
 
     info!("✅ Initial data processing completed successfully");
 
-    // Start periodic check loop
+    // Start periodic check loop. Each check builds a fresh downloader and runs the same
+    // processing function as the initial run.
+    let check = {
+        let (config, state, shutdown, shutdown_flag) = (config.clone(), state.clone(), shutdown.clone(), shutdown_flag.clone());
+        move |force: bool| {
+            let (config, state, shutdown, shutdown_flag) = (config.clone(), state.clone(), shutdown.clone(), shutdown_flag.clone());
+            let (mq_factory, compiled_rules) = (mq_factory.clone(), compiled_rules.clone());
+            async move {
+                // A downloader that cannot be built fails the check like any other error: the
+                // loop marks the status Failed and schedules a retry. For a trigger this matters
+                // twice over, because wait_for_trigger has already consumed the request.
+                let mut downloader = Downloader::new(config.discogs_root.clone()).await.context("Failed to create downloader")?;
+                process_discogs_data(config, state, shutdown, shutdown_flag, force, &mut downloader, mq_factory, compiled_rules).await
+            }
+        }
+    };
+    let periodic = Duration::from_secs(config.periodic_check_days * 24 * 60 * 60);
+    periodic_check_loop(periodic, state, shutdown, shutdown_flag, trigger, check).await;
+
+    Ok(())
+}
+
+/// Run checks on the periodic schedule and on `/trigger`, retrying a failed check with backoff.
+///
+/// `run_check(force_reprocess)` runs one check. After a success the loop waits the full
+/// `periodic` interval; after a failure (`Ok(false)` or `Err`) it marks the status `Failed` and
+/// retries after the backoff from [`CheckSchedule`] (minutes, growing to hours), so a broker
+/// blip during a monthly check delays the dump by minutes rather than a whole interval. The
+/// retry repeats the failed request, including its `force_reprocess` flag, so a forced
+/// reprocess that failed before writing its fresh state marker is not quietly downgraded to a
+/// resume of the old, completed marker. A trigger still starts a check at once, retry pending
+/// or not, and its outcome resets or advances the backoff like any other check.
+///
+/// Returns when shutdown is requested.
+pub(crate) async fn periodic_check_loop<F, Fut>(
+    periodic: Duration,
+    state: Arc<RwLock<ExtractorState>>,
+    shutdown: Arc<tokio::sync::Notify>,
+    shutdown_flag: Arc<AtomicBool>,
+    trigger: Arc<tokio::sync::Mutex<Option<bool>>>,
+    mut run_check: F,
+) where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    let mut schedule = CheckSchedule::new(periodic);
+    // The force flag of the last failed check, repeated by its retry.
+    let mut retry_force = false;
+
     loop {
         // If a shutdown arrived during processing (or between iterations), stop before sleeping.
-        // The periodic select! below also has a shutdown arm for signals that arrive mid-sleep,
-        // but this poll catches signals delivered while process_discogs_data was running.
+        // The select! below also has a shutdown arm for signals that arrive mid-sleep, but this
+        // poll catches signals delivered while a check was running.
         if shutdown_flag.load(Ordering::SeqCst) {
             info!("🛑 Shutdown detected, exiting Discogs periodic check loop");
             break;
         }
 
         // Transition Completed → Waiting before sleeping so downstream observers
-        // (MusicBrainz extractor, admin dashboard tracker) can tell the difference
-        // between "just finished" and "on periodic schedule". Failed is preserved
-        // to keep the failure signal visible until the next attempt.
+        // (admin dashboard tracker) can tell the difference between "just finished" and
+        // "on periodic schedule". Failed is preserved to keep the failure signal visible
+        // (and /health unhealthy) until the next attempt.
         {
             let mut s = state.write().await;
             if s.extraction_status == ExtractionStatus::Completed {
@@ -914,75 +962,63 @@ pub async fn run_extraction_loop(
             }
         }
 
-        let check_interval = Duration::from_secs(config.periodic_check_days * 24 * 60 * 60);
-        info!("⏰ Waiting {} days before next check...", config.periodic_check_days);
+        let wait = schedule.next_wait();
+        if schedule.consecutive_failures() == 0 {
+            info!("⏰ Waiting {} days before next check...", wait.as_secs() / (24 * 60 * 60));
+        } else {
+            warn!("🔁 Retrying the failed check in {} minutes (consecutive failures: {})", wait.as_secs() / 60, schedule.consecutive_failures());
+        }
 
-        tokio::select! {
-            _ = sleep(check_interval) => {
-                info!("🔄 Starting periodic check for new or updated Discogs files...");
-                let start = Instant::now();
-
-                let mut downloader = match Downloader::new(config.discogs_root.clone()).await {
-                    Ok(dl) => dl,
-                    Err(e) => {
-                        error!("❌ Failed to create downloader for periodic check: {}", e);
-                        // The run never starts, so nothing downstream would ever move the
-                        // status off Waiting. Record the failure so /health reports a
-                        // terminal, non-success state instead of a parked one that the
-                        // API's extraction tracker reads as success.
-                        reset_status_after_failed_check(&state).await;
-                        continue;
-                    }
-                };
-                match process_discogs_data(config.clone(), state.clone(), shutdown.clone(), shutdown_flag.clone(), false, &mut downloader, mq_factory.clone(), compiled_rules.clone()).await {
-                    Ok(true) => {
-                        info!("✅ Periodic check completed successfully in {:?}", start.elapsed());
-                    }
-                    Ok(false) => {
-                        error!("❌ Periodic check completed with errors");
-                    }
-                    Err(e) => {
-                        error!("❌ Periodic check failed: {}", e);
-                        // Backstop: an early `?` in process_discogs_data leaves status at Running.
-                        // Reset to Failed so /trigger recovery is not wedged for the whole
-                        // periodic sleep and /health reports the failed run.
-                        reset_status_after_failed_check(&state).await;
-                    }
+        let (label, force) = tokio::select! {
+            _ = sleep(wait) => {
+                if schedule.consecutive_failures() == 0 {
+                    info!("🔄 Starting periodic check for new or updated Discogs files...");
+                    ("Periodic check", false)
+                } else {
+                    info!("🔄 Retrying failed Discogs check (force_reprocess={})...", retry_force);
+                    ("Retried check", retry_force)
                 }
             }
-            trigger_force_reprocess = wait_for_trigger(&trigger) => {
-                info!("🔄 Extraction triggered via API (force_reprocess={})...", trigger_force_reprocess);
-                let start = Instant::now();
-                let mut downloader = match Downloader::new(config.discogs_root.clone()).await {
-                    Ok(dl) => dl,
-                    Err(e) => {
-                        error!("❌ Failed to create downloader for triggered extraction: {}", e);
-                        // wait_for_trigger already CONSUMED the trigger flag, so this run is
-                        // lost. Without a status write the extractor stays parked at Waiting
-                        // forever and the API's extraction tracker records the phantom run as
-                        // finished — with the PREVIOUS run's record counts, which makes the
-                        // false success look entirely convincing.
-                        reset_status_after_failed_check(&state).await;
-                        continue;
-                    }
-                };
-                match process_discogs_data(config.clone(), state.clone(), shutdown.clone(), shutdown_flag.clone(), trigger_force_reprocess, &mut downloader, mq_factory.clone(), compiled_rules.clone()).await {
-                    Ok(true) => info!("✅ Triggered extraction completed successfully in {:?}", start.elapsed()),
-                    Ok(false) => error!("❌ Triggered extraction completed with errors"),
-                    Err(e) => {
-                        error!("❌ Triggered extraction failed: {}", e);
-                        reset_status_after_failed_check(&state).await;
-                    }
-                }
+            force = wait_for_trigger(&trigger) => {
+                info!("🔄 Extraction triggered via API (force_reprocess={})...", force);
+                ("Triggered extraction", force)
             }
             _ = shutdown.notified() => {
                 info!("🛑 Shutdown requested, stopping periodic checks");
                 break;
             }
-        }
-    }
+        };
 
-    Ok(())
+        let start = Instant::now();
+        let succeeded = match run_check(force).await {
+            Ok(true) => {
+                info!("✅ {} completed successfully in {:?}", label, start.elapsed());
+                true
+            }
+            Ok(false) if shutdown_flag.load(Ordering::SeqCst) => {
+                // Interrupted by shutdown, not failed; the top of the loop exits.
+                continue;
+            }
+            Ok(false) => {
+                error!("❌ {} completed with errors", label);
+                // process_discogs_data records Failed on its own tail; repeat it so every
+                // failed check leaves the same status whatever path it took.
+                reset_status_after_failed_check(&state).await;
+                false
+            }
+            Err(e) => {
+                error!("❌ {} failed: {:#}", label, e);
+                // Backstop: an early `?` in process_discogs_data leaves status at Running, and a
+                // check that never started (no downloader) leaves it at Waiting, which the API's
+                // extraction tracker reads as success. Record Failed so /trigger is not wedged,
+                // /health reports the failed run, and the retry is scheduled.
+                reset_status_after_failed_check(&state).await;
+                false
+            }
+        };
+        schedule.record(succeeded);
+        retry_force = !succeeded && force;
+    }
 }
 
 #[cfg(test)]

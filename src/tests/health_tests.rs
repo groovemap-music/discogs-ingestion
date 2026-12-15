@@ -192,6 +192,15 @@ async fn test_health_server_run_and_endpoints() {
     assert_eq!(body["service"], "discogs-ingestion");
     assert_eq!(body["extraction_status"], "idle");
 
+    // A failed run makes /health fail too, so the image's `curl -f` HEALTHCHECK sees it.
+    state.write().await.extraction_status = ExtractionStatus::Failed;
+    let resp = reqwest::get(format!("{}/health", base_url)).await.unwrap();
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+    assert_eq!(body["status"], "unhealthy");
+    assert_eq!(body["extraction_status"], "failed");
+    state.write().await.extraction_status = ExtractionStatus::Idle;
+
     // Test /metrics endpoint
     let resp = reqwest::get(format!("{}/metrics", base_url)).await.unwrap();
     assert_eq!(resp.status(), 200);
@@ -391,4 +400,37 @@ async fn test_health_and_metrics_report_malformed_records() {
     assert_eq!(metrics.0["malformed_records_total"], 7);
     // error_count stays the publish-error counter it always was.
     assert_eq!(metrics.0["error_count"], 0);
+}
+
+/// A failed run must not be reported as healthy: `/health` answers 503 with `"status":
+/// "unhealthy"` while `extraction_status` is `failed`, so the container HEALTHCHECK and any
+/// monitor reading the status code see the failure instead of a hard-coded 200.
+#[tokio::test]
+async fn test_health_handler_failed_run_is_unhealthy() {
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    state.write().await.extraction_status = ExtractionStatus::Failed;
+    let trigger = Arc::new(Mutex::new(None::<bool>));
+    let (status, json) = health_handler(State((state, trigger))).await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let value = json.0;
+    assert_eq!(value["status"], "unhealthy");
+    assert_eq!(value["extraction_status"], "failed");
+    // The body still carries the detail an operator needs to diagnose the failure.
+    assert_eq!(value["service"], "discogs-ingestion");
+    assert!(value["extraction_progress"]["total"].is_number());
+}
+
+/// Every status other than `failed` is healthy, including a run in progress and the parked
+/// `waiting` state between checks.
+#[tokio::test]
+async fn test_health_handler_non_failed_statuses_are_healthy() {
+    for extraction_status in [ExtractionStatus::Idle, ExtractionStatus::Running, ExtractionStatus::Completed, ExtractionStatus::Waiting] {
+        let state = Arc::new(RwLock::new(ExtractorState::default()));
+        state.write().await.extraction_status = extraction_status;
+        let trigger = Arc::new(Mutex::new(None::<bool>));
+        let (status, json) = health_handler(State((state, trigger))).await;
+        assert_eq!(status, StatusCode::OK, "{extraction_status:?} must be healthy");
+        assert_eq!(json.0["status"], "healthy", "{extraction_status:?} must be healthy");
+    }
 }

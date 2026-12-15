@@ -82,7 +82,7 @@ Numeric values for `PERIODIC_CHECK_DAYS`, `MAX_WORKERS`, `BATCH_SIZE`, `QUEUE_SI
 | `RABBITMQ_USERNAME` / `RABBITMQ_PASSWORD` | `groovemap` | Broker credentials. Set `<NAME>_FILE` to read the value from a secret file instead. |
 | `DISCOGS_ROOT` | `/discogs-data` | Where dumps and [state markers](docs/state-marker-system.md) are stored. |
 | `DISCOGS_EXCHANGE_PREFIX` | `groovemap-discogs` | Prefix of the RabbitMQ exchanges. |
-| `PERIODIC_CHECK_DAYS` | `15` | Days between checks for a new dump. |
+| `PERIODIC_CHECK_DAYS` | `15` | Days between checks for a new dump. A failed check is retried sooner: after 5 minutes, then with the wait doubling up to 6 hours, until a check succeeds. |
 | `HEALTH_PORT` | `8000` | Port of the HTTP endpoints below. |
 | `MAX_WORKERS` | CPU count | Worker count. |
 | `BATCH_SIZE` | `100` | Records per published batch. |
@@ -105,7 +105,7 @@ The service listens on `HEALTH_PORT` (the image exposes `8000` and runs a `/heal
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /health` | Service name, extraction status, per-entity progress and malformed records, and time since each entity last finished. |
+| `GET /health` | Service name, extraction status, per-entity progress and malformed records, and time since each entity last finished. Answers `200` with `"status": "healthy"`, or `503` with `"status": "unhealthy"` while `extraction_status` is `failed` (until a retry or a `/trigger` run starts). |
 | `GET /metrics` | JSON progress counters, malformed-record counters, and publish error count. |
 | `GET /ready` | `200` once a run has started or finished, otherwise `503`. |
 | `POST /trigger` | Start a run now. Optional JSON body `{"force_reprocess": true}`. Returns `202`, or `409` if a run is active. |

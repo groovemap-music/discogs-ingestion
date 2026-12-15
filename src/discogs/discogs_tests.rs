@@ -663,3 +663,109 @@ async fn run_fails_before_parsing_when_published_checksum_lacks_a_data_file() {
 async fn run_fails_before_parsing_when_no_published_checksum_is_listed() {
     assert_run_refuses_unverifiable_dump(PublishedChecksum::NotListed, "No published CHECKSUM file is listed").await;
 }
+
+// ── periodic_check_loop: a failed check is retried with backoff ──────
+
+/// One recorded call of the check closure: when it ran, its force flag, and the status the
+/// loop left before it.
+#[derive(Debug, Clone)]
+struct CheckCall {
+    at: tokio::time::Instant,
+    force: bool,
+    status_before: ExtractionStatus,
+}
+
+/// Run `periodic_check_loop` on paused time with a scripted sequence of check outcomes. The
+/// call after the last outcome requests shutdown, so the loop ends on its own.
+async fn drive_periodic_loop(periodic: Duration, outcomes: Vec<Result<bool>>, initial_trigger: Option<bool>) -> (Vec<CheckCall>, ExtractionStatus) {
+    let state = Arc::new(RwLock::new(ExtractorState { extraction_status: ExtractionStatus::Completed, ..Default::default() }));
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::new(tokio::sync::Mutex::new(initial_trigger));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::<CheckCall>::new()));
+    let outcomes = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(outcomes)));
+
+    let check = {
+        let (state, shutdown_flag, calls, outcomes) = (state.clone(), shutdown_flag.clone(), calls.clone(), outcomes.clone());
+        move |force: bool| {
+            let (state, shutdown_flag, calls, outcomes) = (state.clone(), shutdown_flag.clone(), calls.clone(), outcomes.clone());
+            async move {
+                let status_before = state.read().await.extraction_status;
+                calls.lock().unwrap().push(CheckCall { at: tokio::time::Instant::now(), force, status_before });
+                let next = outcomes.lock().unwrap().pop_front();
+                match next {
+                    Some(Ok(true)) => {
+                        // What process_discogs_data does on success.
+                        state.write().await.extraction_status = ExtractionStatus::Completed;
+                        Ok(true)
+                    }
+                    Some(other) => {
+                        // A failure path that left the status at Running (an early `?`).
+                        state.write().await.extraction_status = ExtractionStatus::Running;
+                        other
+                    }
+                    None => {
+                        shutdown_flag.store(true, Ordering::SeqCst);
+                        Ok(true)
+                    }
+                }
+            }
+        }
+    };
+
+    tokio::time::timeout(
+        Duration::from_secs(30 * 24 * 60 * 60),
+        periodic_check_loop(periodic, state.clone(), shutdown, shutdown_flag, trigger, check),
+    )
+    .await
+    .expect("the loop must end once shutdown is requested");
+    let calls = calls.lock().unwrap().clone();
+    let final_status = state.read().await.extraction_status;
+    (calls, final_status)
+}
+
+fn gaps(calls: &[CheckCall]) -> Vec<Duration> {
+    calls.windows(2).map(|w| w[1].at - w[0].at).collect()
+}
+
+/// The finding: a failed periodic check was logged and then the loop slept the whole periodic
+/// interval (15 days by default) before trying again. Now a failure (an `Err` or `Ok(false)`)
+/// is retried after 5 minutes, then 10, and a success returns to the periodic interval. While
+/// a retry is pending the status stays Failed, so /health reports it.
+#[tokio::test(start_paused = true)]
+async fn test_periodic_loop_retries_failed_check_with_backoff() {
+    // A short interval keeps the test fast: wait_for_trigger polls every 500ms of virtual time.
+    // The 15-day default is covered by the CheckSchedule tests in runtime.
+    let interval = Duration::from_secs(2 * 60 * 60);
+    let (calls, final_status) = drive_periodic_loop(interval, vec![Err(anyhow::anyhow!("broker connection reset")), Ok(false), Ok(true)], None).await;
+
+    assert_eq!(calls.len(), 4, "failed, retried and failed, retried and succeeded, then the next periodic check: {calls:?}");
+    let gaps = gaps(&calls);
+    let minute = Duration::from_secs(60);
+    // Paused time can add the 500ms trigger-poll granularity to a wait.
+    let close = |got: Duration, want: Duration| got >= want && got < want + minute;
+    assert!(close(gaps[0], 5 * minute), "first retry must come after ~5 minutes, not the periodic interval: {gaps:?}");
+    assert!(close(gaps[1], 10 * minute), "second retry backs off to ~10 minutes: {gaps:?}");
+    assert!(close(gaps[2], interval), "after a success the loop waits the full interval again: {gaps:?}");
+
+    assert_eq!(calls[0].status_before, ExtractionStatus::Waiting, "a successful run parks at Waiting");
+    assert_eq!(calls[1].status_before, ExtractionStatus::Failed, "an Err leaves Failed (not Running) through the retry wait");
+    assert_eq!(calls[2].status_before, ExtractionStatus::Failed, "Ok(false) leaves Failed through the retry wait");
+    assert_eq!(calls[3].status_before, ExtractionStatus::Waiting);
+    assert!(calls.iter().all(|c| !c.force), "periodic checks and their retries do not force a reprocess");
+    assert_eq!(final_status, ExtractionStatus::Waiting, "the recovered service is back on its periodic schedule");
+}
+
+/// A failed triggered check is retried too, and the retry repeats its force_reprocess flag,
+/// so a forced reprocess is not downgraded to a resume of the old marker.
+#[tokio::test(start_paused = true)]
+async fn test_periodic_loop_retries_failed_trigger_with_same_force_flag() {
+    let interval = Duration::from_secs(2 * 60 * 60);
+    let (calls, _) = drive_periodic_loop(interval, vec![Ok(false), Ok(true)], Some(true)).await;
+
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    let gaps = gaps(&calls);
+    assert!(gaps[0] >= Duration::from_secs(300) && gaps[0] < Duration::from_secs(360), "a failed trigger is retried after ~5 minutes: {gaps:?}");
+    assert!(calls[0].force && calls[1].force, "the retry repeats the trigger's force_reprocess: {calls:?}");
+    assert!(!calls[2].force, "after the forced run succeeds, periodic checks do not force: {calls:?}");
+}
