@@ -62,12 +62,13 @@ impl MessagePublisher for CapturingPublisher {
         Ok(())
     }
 
-    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64) -> Result<()> {
+    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()> {
         self.push(&Message::FileComplete(FileCompleteMessage {
             data_type: data_type.to_string(),
             timestamp: Utc::now(),
             total_processed,
             file: file_name.to_string(),
+            skipped_lines,
         }))
     }
 
@@ -76,6 +77,7 @@ impl MessagePublisher for CapturingPublisher {
         version: &str,
         started_at: chrono::DateTime<Utc>,
         record_counts: HashMap<String, u64>,
+        skipped_line_counts: HashMap<String, u64>,
         data_types: &[DataType],
     ) -> Result<()> {
         self.completions.lock().unwrap().push((version.to_string(), data_types.to_vec()));
@@ -84,6 +86,7 @@ impl MessagePublisher for CapturingPublisher {
             timestamp: Utc::now(),
             started_at,
             record_counts,
+            skipped_line_counts,
         }))
     }
 
@@ -139,6 +142,7 @@ fn test_config(root: &Path) -> ExtractorConfig {
         state_save_interval: 1000,
         data_quality_rules: None,
         discogs_exchange_prefix: "groovemap-discogs".to_string(),
+        max_malformed_records: 0,
     }
 }
 

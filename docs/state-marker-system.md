@@ -71,3 +71,14 @@ A file is marked complete only after its `file_complete` event is accepted by th
 broker. An extraction is marked complete only after every file succeeds and the
 `extraction_complete` event is accepted. This ordering prevents a restart from skipping
 a completion signal that was never delivered.
+
+## Malformed records
+
+When a file's parse finishes, `processing_phase.progress_by_file[file]` records
+`malformed_records` (records dropped for an XML error, not included in
+`records_extracted`) and `first_malformed_positions` (the decompressed byte positions of
+the first five), and `processing_phase.malformed_records` holds the sum over all files.
+They are recorded whether or not the file completes. A file with more than
+`DISCOGS_MAX_MALFORMED_RECORDS` (default 0) stays pending and adds the reason to
+`processing_phase.errors`. Markers written before these fields existed load with them as
+0. See [Malformed records](extraction.md#malformed-records).

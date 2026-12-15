@@ -86,6 +86,7 @@ Numeric values for `PERIODIC_CHECK_DAYS`, `MAX_WORKERS`, `BATCH_SIZE`, `QUEUE_SI
 | `QUEUE_SIZE` | `5000` | Internal queue size. |
 | `PROGRESS_LOG_INTERVAL` | `1000` | Records between progress log lines. |
 | `STATE_SAVE_INTERVAL` | `5000` | Records between [state-marker checkpoints](docs/state-marker-periodic-updates.md). |
+| `DISCOGS_MAX_MALFORMED_RECORDS` | `0` | Malformed records a dump file may have and still count as extracted. A file with more fails, so it is not announced complete; see [Malformed records](docs/extraction.md#malformed-records). An unparsable value falls back to `0`. |
 | `DATA_QUALITY_RULES` | unset | Path to an [extraction rules](docs/extraction-rules-guide.md) YAML file (or `--data-quality-rules`). |
 | `FORCE_REPROCESS` | `false` | Reprocess every file on startup (or `-f` / `--force-reprocess`). |
 | `LOCAL_MANIFEST` | unset | Run a local smoke manifest once (or `--local-manifest`). See [extraction](docs/extraction.md). |
@@ -101,8 +102,8 @@ The service listens on `HEALTH_PORT` (the image exposes `8000` and runs a `/heal
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /health` | Service name, extraction status, per-entity progress, and time since each entity last finished. |
-| `GET /metrics` | JSON progress counters and error count. |
+| `GET /health` | Service name, extraction status, per-entity progress and malformed records, and time since each entity last finished. |
+| `GET /metrics` | JSON progress counters, malformed-record counters, and publish error count. |
 | `GET /ready` | `200` once a run has started or finished, otherwise `503`. |
 | `POST /trigger` | Start a run now. Optional JSON body `{"force_reprocess": true}`. Returns `202`, or `409` if a run is active. |
 

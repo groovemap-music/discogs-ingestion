@@ -12,25 +12,23 @@ use tracing::{debug, error, warn};
 
 use crate::types::{DataMessage, DataType};
 
-/// Maximum number of malformed XML records tolerated (skipped) per dump file.
-///
-/// A handful of poison records in a multi-GB monthly dump must not abort the whole
-/// file — that would leave the file permanently un-completable and re-published from
-/// record 0 on every restart. A large number of errors, on the other hand, means the
-/// file is genuinely unusable, so parsing aborts.
-///
-/// A malformed record is dropped whole, uses one unit of the budget however many errors
-/// it holds, and parsing resumes at the next record directly inside the root element:
-/// an element of the record's name nested in the dropped record (`<sublabels><label>`)
-/// is not a record. See [`OpenElements`].
-///
-/// The budget covers XML syntax errors *inside a record* only. A file that is not a
-/// whole dump fails outright, whatever the budget: any I/O error from the file or the
-/// gzip stream (truncated download, missing or bad CRC trailer, not gzip at all), an
-/// XML error outside the root element, a root element other than the one this data
-/// type's dump uses, end of input before that root element closes, and a dump that
-/// yields no records. See [`XmlParser::parse_file`].
-const MAX_MALFORMED_RECORDS_PER_FILE: u64 = 100;
+/// How many malformed records [`XmlParser::parse_file`] names by position, and logs one by
+/// one with their cause. A corrupt dump can hold millions of them; the count covers all of
+/// them, but only this many are named, so the log and the state marker stay bounded.
+pub const MALFORMED_RECORD_SAMPLE: usize = 5;
+
+/// What [`XmlParser::parse_file`] did with one dump file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParseSummary {
+    /// Records parsed and sent downstream.
+    pub records: u64,
+    /// Records dropped because they held an XML error, and so never sent. One per record,
+    /// however many errors it held.
+    pub malformed_records: u64,
+    /// Where the reader reported the first [`MALFORMED_RECORD_SAMPLE`] malformed records, as
+    /// positions in the decompressed stream, for finding them in the dump.
+    pub first_malformed_positions: Vec<u64>,
+}
 
 /// The names of the elements open at the reader's position, outermost first.
 ///
@@ -81,41 +79,48 @@ impl OpenElements {
 }
 
 /// Malformed-record accounting for one file: each record with an XML error is dropped
-/// and uses one unit of [`MAX_MALFORMED_RECORDS_PER_FILE`], however many errors it holds.
+/// and counted once, however many errors it holds.
+///
+/// Dropping is not fatal here. Whether that many dropped records fails the file is the
+/// caller's policy (`DISCOGS_MAX_MALFORMED_RECORDS`), applied to the returned
+/// [`ParseSummary`], so the parser reads to the end and the count is the whole file's.
 struct MalformedRecords<'a> {
     file_path: &'a Path,
     target_element: &'static str,
     count: u64,
+    first_positions: Vec<u64>,
     /// The current record has already been dropped and counted; cleared when the next
     /// record starts.
     skipping: bool,
 }
 
-impl MalformedRecords<'_> {
-    /// Drop the record being parsed because of `reason`. Fails once the budget is spent.
-    fn skip(&mut self, position: u64, reason: &dyn std::fmt::Display) -> Result<()> {
+impl<'a> MalformedRecords<'a> {
+    fn new(file_path: &'a Path, target_element: &'static str) -> Self {
+        Self { file_path, target_element, count: 0, first_positions: Vec::new(), skipping: false }
+    }
+
+    fn summary(self, records: u64) -> ParseSummary {
+        ParseSummary { records, malformed_records: self.count, first_malformed_positions: self.first_positions }
+    }
+
+    /// Drop the record being parsed because of `reason`.
+    fn skip(&mut self, position: u64, reason: &dyn std::fmt::Display) {
         crate::telemetry::record_error(crate::telemetry::Stage::Parse);
         if self.skipping {
             debug!("⏭️ Further XML error at position {} in a record already skipped: {}", position, reason);
-            return Ok(());
+            return;
         }
         self.skipping = true;
         self.count += 1;
-        if self.count > MAX_MALFORMED_RECORDS_PER_FILE {
-            error!(
-                "❌ Aborting {:?}: more than {} malformed XML records (last at position {}): {}",
-                self.file_path, MAX_MALFORMED_RECORDS_PER_FILE, position, reason
+        if self.first_positions.len() < MALFORMED_RECORD_SAMPLE {
+            self.first_positions.push(position);
+            warn!(
+                "⚠️ Skipping malformed XML record #{} at position {} of {:?}, resyncing on the next <{}> directly inside the root: {}",
+                self.count, position, self.file_path, self.target_element, reason
             );
-            bail!(
-                "Exceeded malformed-record budget of {MAX_MALFORMED_RECORDS_PER_FILE} in {:?}: last at position {position}: {reason}",
-                self.file_path
-            );
+        } else {
+            debug!("⏭️ Skipping malformed XML record #{} at position {}: {}", self.count, position, reason);
         }
-        warn!(
-            "⚠️ Skipping malformed XML record at position {} ({}/{} tolerated), resyncing on the next <{}> directly inside the root: {}",
-            position, self.count, MAX_MALFORMED_RECORDS_PER_FILE, self.target_element, reason
-        );
-        Ok(())
     }
 }
 
@@ -232,15 +237,24 @@ impl XmlParser {
 
     /// Parse a gzipped Discogs dump and send each record to the pipeline.
     ///
-    /// Returns the number of records sent. `Ok` means the whole dump was read: the
-    /// gzip stream ended cleanly (every member, CRC and length trailers included), the
-    /// expected root element (`<artists>`, `<labels>`, `<masters>` or `<releases>`)
-    /// opened and closed, and at least one record came out of it. Anything less is an
-    /// error, so a truncated, empty or wrong file is never reported as complete.
+    /// Returns a [`ParseSummary`]: the records sent and the malformed records dropped.
+    /// `Ok` means the whole dump was read: the gzip stream ended cleanly (every member,
+    /// CRC and length trailers included), the expected root element (`<artists>`,
+    /// `<labels>`, `<masters>` or `<releases>`) opened and closed, and at least one record
+    /// came out of it. Anything less is an error, so a truncated, empty or wrong file is
+    /// never reported as complete.
+    ///
+    /// A record holding an XML error is dropped, **counted** in the summary, and parsing
+    /// resumes at the next record directly inside the root element: an element of the
+    /// record's name nested in the dropped record (`<sublabels><label>`) is not a record
+    /// (see [`OpenElements`]). The first [`MALFORMED_RECORD_SAMPLE`] are logged at `warn`
+    /// with their position and cause, and a file with any ends with a `warn` summary. `Ok`
+    /// does not mean nothing was lost: whether the count fails the file is the caller's
+    /// policy, not the parser's.
     ///
     /// The one early `Ok` is a dropped receiver: a downstream stage stopped, and that
     /// stage's own error is what fails the file.
-    pub async fn parse_file(&self, file_path: &Path) -> Result<u64> {
+    pub async fn parse_file(&self, file_path: &Path) -> Result<ParseSummary> {
         // `file_path` comes from operator-controlled config (CLI/config file), not HTTP input.
         let file = File::open(file_path).context(format!("Failed to open file: {:?}", file_path))?; // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
 
@@ -295,7 +309,7 @@ impl XmlParser {
         // Per-record fault isolation state: a malformed record is dropped, and parsing
         // resumes at the next `<target_element>` directly inside the root instead of
         // aborting the file.
-        let mut malformed = MalformedRecords { file_path, target_element, count: 0, skipping: false };
+        let mut malformed = MalformedRecords::new(file_path, target_element);
         let mut last_error_position = u64::MAX;
 
         // Whole-document state: the dump's root element must open, with the name this
@@ -342,7 +356,7 @@ impl XmlParser {
                     }
                     last_error_position = position;
 
-                    malformed.skip(position, &e)?;
+                    malformed.skip(position, &e);
                     element_stack.clear();
                     in_target_element = false;
 
@@ -408,7 +422,7 @@ impl XmlParser {
 
                             if self.sender.send(message).await.is_err() {
                                 warn!("⚠️ Receiver dropped, stopping parsing");
-                                return Ok(record_count);
+                                return Ok(malformed.summary(record_count));
                             }
                             record_count += 1;
                         }
@@ -449,7 +463,7 @@ impl XmlParser {
                         Some(index) => {
                             let position = reader.buffer_position();
                             let reason = format!("</{name}> closes <{name}> while <{}> is still open", open.innermost());
-                            malformed.skip(position, &reason)?;
+                            malformed.skip(position, &reason);
                             element_stack.clear();
                             in_target_element = false;
                             open.close_from(index);
@@ -466,7 +480,7 @@ impl XmlParser {
                         None => {
                             let position = reader.buffer_position();
                             let reason = format!("</{name}> does not match the open <{}>", open.innermost());
-                            malformed.skip(position, &reason)?;
+                            malformed.skip(position, &reason);
                             element_stack.clear();
                             in_target_element = false;
                             if depth > 1 {
@@ -511,7 +525,7 @@ impl XmlParser {
 
                                 if self.sender.send(message).await.is_err() {
                                     warn!("⚠️ Receiver dropped, stopping parsing");
-                                    return Ok(record_count);
+                                    return Ok(malformed.summary(record_count));
                                 }
 
                                 record_count += 1;
@@ -583,7 +597,10 @@ impl XmlParser {
 
         let malformed_records = malformed.count;
         if malformed_records > 0 {
-            warn!("⚠️ Skipped {} malformed XML record(s) while parsing {:?} ({} records parsed)", malformed_records, file_path, record_count);
+            warn!(
+                "⚠️ Skipped {} malformed XML record(s) while parsing {:?} ({} records parsed); first position(s): {:?}",
+                malformed_records, file_path, record_count, malformed.first_positions
+            );
         }
 
         // End of input is only success when it ends a whole dump.
@@ -603,8 +620,8 @@ impl XmlParser {
             bail!("{file_path:?} contains no <{target_element}> records ({malformed_records} malformed record(s) skipped)");
         }
 
-        debug!("✅ Finished parsing {} records from {:?}", record_count, file_path);
-        Ok(record_count)
+        debug!("✅ Finished parsing {} records from {:?} ({} malformed record(s) skipped)", record_count, file_path, malformed_records);
+        Ok(malformed.summary(record_count))
     }
 }
 

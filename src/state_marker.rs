@@ -82,6 +82,15 @@ pub struct FileProcessingStatus {
     /// in which case the status is left alone rather than speculatively invalidated.
     #[serde(default)]
     pub source_checksum: Option<String>,
+    /// Malformed records the parser dropped from this file; `records_extracted` does not
+    /// include them. Recorded whether or not the file then counts as extracted. Defaulted so
+    /// markers written before this field existed still load.
+    #[serde(default)]
+    pub malformed_records: u64,
+    /// The decompressed byte positions of the first few malformed records, for finding them
+    /// in the dump.
+    #[serde(default)]
+    pub first_malformed_positions: Vec<u64>,
 }
 
 impl Default for FileProcessingStatus {
@@ -94,6 +103,8 @@ impl Default for FileProcessingStatus {
             started_at: None,
             completed_at: None,
             source_checksum: None,
+            malformed_records: 0,
+            first_malformed_positions: Vec::new(),
         }
     }
 }
@@ -107,6 +118,9 @@ pub struct ProcessingPhase {
     pub files_processed: usize,
     pub files_total: usize,
     pub records_extracted: u64,
+    /// Sum of `malformed_records` over every file. Defaulted so older markers still load.
+    #[serde(default)]
+    pub malformed_records: u64,
     pub current_file: Option<String>,
     pub progress_by_file: HashMap<String, FileProcessingStatus>,
     pub errors: Vec<String>,
@@ -121,6 +135,7 @@ impl Default for ProcessingPhase {
             files_processed: 0,
             files_total: 0,
             records_extracted: 0,
+            malformed_records: 0,
             current_file: None,
             progress_by_file: HashMap::new(),
             errors: Vec::new(),
@@ -452,6 +467,7 @@ impl StateMarker {
         self.processing_phase.files_total = files_total;
         self.processing_phase.files_processed = 0;
         self.processing_phase.records_extracted = 0;
+        self.processing_phase.malformed_records = 0;
         // Update summary status when processing starts
         self.summary.overall_status = PhaseStatus::InProgress;
     }
@@ -511,9 +527,22 @@ impl StateMarker {
         }
     }
 
+    /// Record the malformed records the parser dropped from `filename`.
+    ///
+    /// Called whether or not the file then counts as extracted, so a file failed for having
+    /// too many still shows how many, and where, in the marker.
+    pub fn record_malformed_records(&mut self, filename: &str, malformed_records: u64, first_positions: &[u64]) {
+        if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
+            status.malformed_records = malformed_records;
+            status.first_malformed_positions = first_positions.to_vec();
+        }
+        self.sync_phase_totals();
+    }
+
     /// Sync processing and publishing phase totals from per-file progress
     fn sync_phase_totals(&mut self) {
         self.processing_phase.records_extracted = self.processing_phase.progress_by_file.values().map(|s| s.records_extracted).sum();
+        self.processing_phase.malformed_records = self.processing_phase.progress_by_file.values().map(|s| s.malformed_records).sum();
         self.publishing_phase.messages_published = self.processing_phase.progress_by_file.values().map(|s| s.messages_published).sum();
         self.publishing_phase.batches_sent = self.processing_phase.progress_by_file.values().map(|s| s.batches_sent).sum();
     }

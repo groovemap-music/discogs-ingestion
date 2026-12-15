@@ -224,3 +224,29 @@ fn test_from_env_secret_file_with_whitespace() {
         env::remove_var("RABBITMQ_PASSWORD_FILE");
     }
 }
+
+#[test]
+#[serial]
+fn test_max_malformed_records_from_env() {
+    // Default 0: a file fails on its first malformed record.
+    unsafe {
+        env::remove_var("DISCOGS_MAX_MALFORMED_RECORDS");
+    }
+    assert_eq!(ExtractorConfig::default().max_malformed_records, 0);
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_malformed_records, 0);
+
+    unsafe {
+        env::set_var("DISCOGS_MAX_MALFORMED_RECORDS", " 25 ");
+    }
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_malformed_records, 25);
+
+    // A typo falls back to the strictest limit, never to "unlimited".
+    unsafe {
+        env::set_var("DISCOGS_MAX_MALFORMED_RECORDS", "lots");
+    }
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_malformed_records, 0);
+
+    unsafe {
+        env::remove_var("DISCOGS_MAX_MALFORMED_RECORDS");
+    }
+}

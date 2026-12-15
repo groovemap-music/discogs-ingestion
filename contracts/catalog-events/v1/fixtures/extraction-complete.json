@@ -2,6 +2,9 @@
   "record_counts": {
     "artists": 1
   },
+  "skipped_line_counts": {
+    "artists": 0
+  },
   "started_at": "2000-01-01T00:00:00Z",
   "timestamp": "2000-01-01T00:00:01Z",
   "type": "extraction_complete",

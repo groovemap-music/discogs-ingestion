@@ -131,12 +131,15 @@ pub trait MessagePublisher: Send + Sync {
     async fn setup_exchange(&self, data_type: DataType) -> Result<()>;
     async fn publish(&self, message: Message, data_type: DataType) -> Result<()>;
     async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> Result<()>;
-    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64) -> Result<()>;
+    /// Announce a file as extracted. `skipped_lines` is the file's malformed records, dropped
+    /// and never published (the field name is shared with the MusicBrainz producer).
+    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()>;
     async fn send_extraction_complete(
         &self,
         version: &str,
         started_at: chrono::DateTime<chrono::Utc>,
         record_counts: std::collections::HashMap<String, u64>,
+        skipped_line_counts: std::collections::HashMap<String, u64>,
         data_types: &[DataType],
     ) -> Result<()>;
     async fn close(&self) -> Result<()>;
@@ -458,13 +461,21 @@ impl MessagePublisher for MessageQueue {
         .await
     }
 
-    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64) -> Result<()> {
-        let message =
-            FileCompleteMessage { data_type: data_type.to_string(), timestamp: chrono::Utc::now(), total_processed, file: file_name.to_string() };
+    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()> {
+        let message = FileCompleteMessage {
+            data_type: data_type.to_string(),
+            timestamp: chrono::Utc::now(),
+            total_processed,
+            file: file_name.to_string(),
+            skipped_lines,
+        };
 
         self.publish(Message::FileComplete(message), data_type).await?;
 
-        info!("🎉 File processing complete for {}! Total records processed: {}", data_type, total_processed);
+        info!(
+            "🎉 File processing complete for {}! Total records processed: {}, malformed records skipped: {}",
+            data_type, total_processed, skipped_lines
+        );
 
         Ok(())
     }
@@ -474,9 +485,11 @@ impl MessagePublisher for MessageQueue {
         version: &str,
         started_at: chrono::DateTime<chrono::Utc>,
         record_counts: std::collections::HashMap<String, u64>,
+        skipped_line_counts: std::collections::HashMap<String, u64>,
         data_types: &[DataType],
     ) -> Result<()> {
-        let message = ExtractionCompleteMessage { version: version.to_string(), timestamp: chrono::Utc::now(), started_at, record_counts };
+        let message =
+            ExtractionCompleteMessage { version: version.to_string(), timestamp: chrono::Utc::now(), started_at, record_counts, skipped_line_counts };
 
         // Publish to specified data type exchanges so every consumer queue receives it
         // Attempt all exchanges before returning, so a single failure doesn't prevent
