@@ -61,8 +61,18 @@ impl HealthServer {
 async fn health_handler(State((state, _)): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
     let state = state.read().await;
 
+    // A failed run makes the service unhealthy until a later attempt starts: the periodic loop
+    // retries it with backoff, and an operator can POST /trigger. Answering 200 here hid the
+    // failure from the container HEALTHCHECK and from anything else that reads the status code.
+    let failed = state.extraction_status == ExtractionStatus::Failed;
+    let (code, status) = if failed {
+        (StatusCode::SERVICE_UNAVAILABLE, "unhealthy")
+    } else {
+        (StatusCode::OK, "healthy")
+    };
+
     let health = json!({
-        "status": "healthy",
+        "status": status,
         "service": "discogs-ingestion",
         "extraction_status": state.extraction_status.as_str(),
         "extraction_progress": {
@@ -90,7 +100,7 @@ async fn health_handler(State((state, _)): State<AppState>) -> (StatusCode, Json
         "timestamp": Utc::now().to_rfc3339(),
     });
 
-    (StatusCode::OK, Json(health))
+    (code, Json(health))
 }
 
 async fn metrics_handler(State((state, _)): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
