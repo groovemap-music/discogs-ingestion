@@ -35,34 +35,35 @@ just setup
 just check
 ```
 
-To run the service locally you need a RabbitMQ broker. By default the service logs in as
-user `groovemap` with password `groovemap`, so create a matching user (RabbitMQ's built-in
-`guest` user only works from loopback, so do not rely on it), or set `RABBITMQ_USERNAME` and
-`RABBITMQ_PASSWORD` to credentials that exist:
+To see the service work end to end, run the smoke. It needs docker, and starts and removes its
+own RabbitMQ at the pinned deployment image, so there is no broker or user to set up first:
+
+```bash
+just smoke
+```
+
+It creates the `groovemap` user the service logs in as, declares the four exchanges and binds a
+queue to each, processes the four synthetic manifests in `contracts/extractor-smoke/v1/` as one
+dump without downloading anything, then prints the events each queue received and checks them
+against the fixture. It exits 0 only if every queue holds the expected events and one
+`extraction_complete`.
+
+The queues matter: the service fails closed when a message is unroutable, so a run against a
+broker with no queue bound to the exchange logs `312 NO_ROUTE` and fails. That is intended. With
+your own broker, create the user (RabbitMQ's built-in `guest` user only works from loopback) or
+set `RABBITMQ_USERNAME` and `RABBITMQ_PASSWORD`, and bind a queue to each exchange you publish to:
 
 ```bash
 rabbitmqctl add_user groovemap groovemap
 rabbitmqctl set_permissions -p / groovemap ".*" ".*" ".*"
 ```
 
-This example points at a broker on `localhost` and keeps downloaded dumps in `./data`:
+A local-manifest run is one-shot: it exits when its file is done and serves no `/health`. The
+service itself downloads the latest complete monthly Discogs dump set, publishes events, then
+checks again every `PERIODIC_CHECK_DAYS` days, and serves `/health` while it runs:
 
 ```bash
 RABBITMQ_HOST=localhost DISCOGS_ROOT=./data cargo run --locked
-```
-
-The service downloads the latest complete monthly Discogs dump set, publishes events, then
-checks again every `PERIODIC_CHECK_DAYS` days. To try the pipeline without downloading
-public dumps, process the synthetic smoke fixture once:
-
-```bash
-RABBITMQ_HOST=localhost DISCOGS_ROOT=./data cargo run --locked -- \
-  --local-manifest contracts/extractor-smoke/v1/manifest.json
-```
-
-Check that it is up:
-
-```bash
 curl http://localhost:8000/health
 ```
 
