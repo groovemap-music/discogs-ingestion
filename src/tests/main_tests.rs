@@ -113,7 +113,8 @@ async fn test_failed_initial_run_emits_error_event_through_filter() {
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let err = anyhow::anyhow!("initial Discogs run failed");
-    report_extraction_failure(&err, Some("60")).await;
+    let token = CancellationToken::new();
+    report_extraction_failure(&err, cooldown(Some("60"), false, &token)).await;
 
     let out = capture.text();
     let failed = out.lines().find(|l| l.contains("discogs-ingestion failed")).unwrap_or_else(|| panic!("no failure event logged: {out}"));
@@ -135,7 +136,8 @@ async fn test_failure_event_logs_the_root_cause_not_only_the_outer_context() {
     let err = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         .context("Failed to stage local manifest input: discogs_20000101_releases.xml.gz")
         .context("Failed to download Discogs data");
-    report_extraction_failure(&err, Some("0")).await;
+    let token = CancellationToken::new();
+    report_extraction_failure(&err, cooldown(Some("0"), false, &token)).await;
 
     let out = capture.text();
     let failed = out.lines().find(|l| l.contains("discogs-ingestion failed")).unwrap_or_else(|| panic!("no failure event logged: {out}"));
@@ -147,8 +149,8 @@ async fn test_failure_event_logs_the_root_cause_not_only_the_outer_context() {
 #[tokio::test]
 async fn test_setup_shutdown_handler() {
     let shutdown = setup_shutdown_handler();
-    // Just verify it creates a valid Notify instance
-    assert!(Arc::strong_count(&shutdown) >= 1);
+    assert!(Arc::strong_count(&shutdown.notify) >= 1);
+    assert!(!shutdown.token.is_cancelled(), "no signal yet, so no shutdown request");
 }
 
 #[test]
@@ -194,7 +196,8 @@ async fn test_apply_failure_cooldown_zero_returns_immediately() {
     // FAILURE_COOLDOWN_SECS=0 must not sleep at all — under start_paused this
     // would otherwise hang forever waiting on virtual time to advance.
     let start = tokio::time::Instant::now();
-    apply_failure_cooldown(Some("0")).await;
+    let token = CancellationToken::new();
+    apply_failure_cooldown(cooldown(Some("0"), false, &token)).await;
     assert!(start.elapsed() < std::time::Duration::from_millis(5));
 }
 
@@ -202,7 +205,117 @@ async fn test_apply_failure_cooldown_zero_returns_immediately() {
 async fn test_apply_failure_cooldown_advances_virtual_clock() {
     // Verify a non-zero value actually requests a sleep of that duration.
     let start = tokio::time::Instant::now();
-    apply_failure_cooldown(Some("60")).await;
+    let token = CancellationToken::new();
+    apply_failure_cooldown(cooldown(Some("60"), false, &token)).await;
     let elapsed = start.elapsed();
     assert!(elapsed >= std::time::Duration::from_secs(60), "expected ≥60s virtual sleep, got {:?}", elapsed);
+}
+
+fn cooldown<'a>(env_value: Option<&'a str>, one_shot: bool, shutdown: &'a CancellationToken) -> FailureCooldown<'a> {
+    FailureCooldown { env_value, one_shot, shutdown }
+}
+
+// ── failure cooldown vs. shutdown (gm-discogs-ingestion-kjy) ─────────
+
+#[tokio::test(start_paused = true)]
+async fn test_failure_cooldown_ends_when_shutdown_is_requested_mid_sleep() {
+    // Regression: the cooldown was a plain sleep, so a SIGTERM/Ctrl+C during it was logged and
+    // ignored for the full 600s, and a container stop always ended in SIGKILL.
+    let token = CancellationToken::new();
+    let signal = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        signal.cancel();
+    });
+
+    let start = tokio::time::Instant::now();
+    apply_failure_cooldown(cooldown(Some("600"), false, &token)).await;
+    let elapsed = start.elapsed();
+    assert!(elapsed >= std::time::Duration::from_secs(5), "cooldown ended before the signal: {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(6), "cooldown ignored the shutdown request: slept {elapsed:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_failure_cooldown_skipped_when_shutdown_was_already_requested() {
+    // A signal that arrived before the failure (nothing was waiting for it then) must still stop
+    // the cooldown from starting.
+    let capture = LogCapture::default();
+    let _guard = tracing::subscriber::set_default(main_filtered_subscriber("INFO", &capture));
+    let token = CancellationToken::new();
+    token.cancel();
+
+    let start = tokio::time::Instant::now();
+    apply_failure_cooldown(cooldown(Some("600"), false, &token)).await;
+    assert!(start.elapsed() < std::time::Duration::from_secs(1), "slept {:?} after shutdown was requested", start.elapsed());
+    let out = capture.text();
+    assert!(!out.contains("Sleeping"), "announced a cooldown it must not take: {out}");
+    assert!(out.contains("without the failure cooldown"), "skip not logged: {out}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_failure_cooldown_skipped_for_one_shot_local_manifest_run() {
+    // A --local-manifest run is one-shot and never restarted by a supervisor, so the restart-loop
+    // backstop has nothing to protect: a failed smoke must give the prompt back at once.
+    let capture = LogCapture::default();
+    let _guard = tracing::subscriber::set_default(main_filtered_subscriber("INFO", &capture));
+    let token = CancellationToken::new();
+
+    let start = tokio::time::Instant::now();
+    apply_failure_cooldown(cooldown(None, true, &token)).await;
+    apply_failure_cooldown(cooldown(Some("600"), true, &token)).await;
+    assert!(start.elapsed() < std::time::Duration::from_secs(1), "one-shot run slept {:?}", start.elapsed());
+    let out = capture.text();
+    assert!(!out.contains("Sleeping"), "one-shot run announced a cooldown: {out}");
+    assert!(out.contains("One-shot --local-manifest run"), "skip not logged: {out}");
+}
+
+// ── signal relay ──────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn test_first_signal_requests_shutdown_durably_and_wakes_waiters() {
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let token = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // Created before the signal, so notify_waiters() must complete it.
+    let registered = notify.clone().notified_owned();
+    let waiter = tokio::spawn(registered);
+    let relay = {
+        let (notify, token) = (notify.clone(), token.clone());
+        tokio::spawn(async move { relay_shutdown_signals(&mut rx, &notify, &token).await })
+    };
+
+    tx.send(ShutdownSignal::Terminate).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await.expect("parked waiter not woken").unwrap();
+    // The old handler only called notify_waiters(): code that looked AFTER the signal (the
+    // failure cooldown) never saw it. The token keeps the request.
+    assert!(token.is_cancelled(), "first signal did not record the shutdown request");
+    tokio::time::timeout(std::time::Duration::from_secs(5), token.cancelled()).await.expect("late waiter missed the signal");
+    assert!(!relay.is_finished(), "relay stopped listening after the first signal");
+    drop(tx);
+    assert_eq!(relay.await.unwrap(), None, "a closed signal source is not a second signal");
+}
+
+#[tokio::test]
+async fn test_second_signal_is_returned_for_an_immediate_exit() {
+    // Regression: after the first signal the handler task ended while tokio's handler stayed
+    // installed, so a second SIGTERM or Ctrl+C was swallowed and only SIGKILL stopped the process.
+    let notify = tokio::sync::Notify::new();
+    let token = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(ShutdownSignal::Terminate).unwrap();
+    tx.send(ShutdownSignal::Interrupt).unwrap();
+
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), relay_shutdown_signals(&mut rx, &notify, &token))
+        .await
+        .expect("second signal not acted on");
+    assert_eq!(second, Some(ShutdownSignal::Interrupt));
+    assert!(token.is_cancelled());
+}
+
+#[test]
+fn test_forced_exit_codes_follow_the_signal_convention() {
+    assert_eq!(ShutdownSignal::Interrupt.exit_code(), 128 + 2);
+    assert_eq!(ShutdownSignal::Terminate.exit_code(), 128 + 15);
+    assert_eq!(ShutdownSignal::Terminate.name(), "SIGTERM");
 }

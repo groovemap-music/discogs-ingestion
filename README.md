@@ -67,6 +67,8 @@ RABBITMQ_HOST=localhost DISCOGS_ROOT=./data cargo run --locked
 curl http://localhost:8000/health
 ```
 
+SIGTERM or Ctrl+C starts a graceful stop. A second one exits at once, with status 143 or 130.
+
 ## Configuration
 
 The service reads environment variables. Values that do not parse fall back to the default.
@@ -91,7 +93,7 @@ Numeric values for `PERIODIC_CHECK_DAYS`, `MAX_WORKERS`, `BATCH_SIZE`, `QUEUE_SI
 | `DATA_QUALITY_RULES` | unset | Path to an [extraction rules](docs/extraction-rules-guide.md) YAML file (or `--data-quality-rules`). |
 | `FORCE_REPROCESS` | `false` | Reprocess every file on startup (or `-f` / `--force-reprocess`). |
 | `LOCAL_MANIFEST` | unset | Run a local smoke manifest once (or `--local-manifest`). See [extraction](docs/extraction.md). |
-| `FAILURE_COOLDOWN_SECS` | `600` | Seconds to sleep before exiting after a fatal failure, to avoid restart loops. `0` disables it. |
+| `FAILURE_COOLDOWN_SECS` | `600` | Seconds to sleep before exiting after a fatal failure, to avoid restart loops. `0` disables it. A one-shot `--local-manifest` run skips it, and SIGTERM or Ctrl+C ends it at once. |
 | `LOG_LEVEL` | `INFO` | Case-insensitive `DEBUG`, `INFO`, `WARNING` (or `WARN`), `ERROR`, or `CRITICAL` (same as `ERROR`). Other values fall back to `INFO`; there is no `TRACE`. Applies to this crate; the AMQP client (`lapin`) logs at `warn`, or `info` under `DEBUG`. The container image sets `INFO`. |
 | `ENVIRONMENT` | `development` | See [Structured logging](#structured-logging). |
 
