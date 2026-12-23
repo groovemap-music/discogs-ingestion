@@ -29,6 +29,13 @@ class SmokeRecipeTests(unittest.TestCase):
         for block in re.findall(r"```bash\n(.*?)```", README, re.S):
             self.assertFalse("--local-manifest" in block, f"README runs a manifest by hand:\n{block}")
 
+    def test_readme_data_root_is_outside_the_repo_and_repo_data_is_ignored(self) -> None:
+        """A quick start that writes dumps into an un-ignored ./data invites committing them."""
+        for block in re.findall(r"```bash\n(.*?)```", README, re.S):
+            self.assertNotIn("DISCOGS_ROOT=./", block, f"README keeps dumps inside the repo:\n{block}")
+        ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn("/data/", ignored)
+
     def test_recipe_binds_a_queue_to_each_exchange_and_runs_all_four_manifests(self) -> None:
         smoke = recipe("smoke")
         for data_type in TYPES:
