@@ -63,7 +63,7 @@ service itself downloads the latest complete monthly Discogs dump set, publishes
 checks again every `PERIODIC_CHECK_DAYS` days, and serves `/health` while it runs:
 
 ```bash
-RABBITMQ_HOST=localhost DISCOGS_ROOT=./data cargo run --locked
+RABBITMQ_HOST=localhost DISCOGS_ROOT="$HOME/discogs-data" cargo run --locked
 curl http://localhost:8000/health
 ```
 
