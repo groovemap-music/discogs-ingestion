@@ -2230,3 +2230,28 @@ filters:
     let msg = result.unwrap_err().to_string();
     assert!(msg.contains("foobar"), "Expected unknown type name in error: {msg}");
 }
+
+// ── YAML reader parity ───────────────────────────────────────────────
+
+/// The shipped rules were read with serde_yaml_ng (YAML 1.1 flavoured) before the move to
+/// serde-saphyr. The snapshot was written from that old reader's `RulesConfig` of the same file;
+/// the new reader must produce exactly it, so no key or value changed meaning.
+#[test]
+fn shipped_rules_parse_to_the_snapshot_the_previous_yaml_reader_produced() {
+    let yaml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/extraction-rules.yaml")).unwrap();
+    let snapshot = include_str!("fixtures/extraction-rules.snapshot.json");
+    let expected: serde_json::Value = serde_json::from_str(snapshot).unwrap();
+    let actual = serde_json::to_value(RulesConfig::parse(&yaml).unwrap()).unwrap();
+    assert_eq!(actual, expected);
+    // serde_json maps are sorted, so the canonical text matches the committed file byte for byte.
+    assert_eq!(serde_json::to_string_pretty(&actual).unwrap() + "\n", snapshot);
+}
+
+#[test]
+fn rules_yaml_with_a_duplicate_key_is_refused() {
+    let top_level = "rules:\n  releases: []\nrules:\n  artists: []\n";
+    assert!(RulesConfig::parse(top_level).is_err(), "a repeated top-level key must fail the load");
+    let in_rule = "rules:\n  releases:\n    - name: a\n      name: b\n      field: x\n      condition: {type: required}\n      severity: error\n";
+    assert!(RulesConfig::parse(in_rule).is_err(), "a repeated key inside a rule must fail the load");
+    assert!(RulesConfig::parse("rules:\n  releases: []\n").is_ok());
+}

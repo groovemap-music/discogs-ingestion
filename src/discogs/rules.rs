@@ -12,6 +12,7 @@ use crate::types::DataType;
 // ── YAML deserialization types ──────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct RulesConfig {
     #[serde(default)]
     pub skip_records: HashMap<String, Vec<SkipCondition>>,
@@ -22,6 +23,7 @@ pub struct RulesConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct SkipCondition {
     pub field: String,
     pub contains: String,
@@ -29,6 +31,7 @@ pub struct SkipCondition {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct NullifyCondition {
     #[serde(rename = "type")]
     pub condition_type: String,
@@ -37,6 +40,7 @@ pub struct NullifyCondition {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(untagged)]
 pub enum FilterCondition {
     RemoveMatching { field: String, remove_matching: String, reason: String },
@@ -44,6 +48,7 @@ pub enum FilterCondition {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct Rule {
     pub name: String,
     pub description: Option<String>,
@@ -53,6 +58,7 @@ pub struct Rule {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,
@@ -71,6 +77,7 @@ impl fmt::Display for Severity {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum RuleCondition {
     Range { min: Option<f64>, max: Option<f64> },
@@ -134,7 +141,15 @@ impl RulesConfig {
         // the path comes from operator config, not an HTTP request.
         let contents = std::fs::read_to_string(&canonical) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
             .with_context(|| format!("Failed to read rules file: {:?}", canonical))?;
-        serde_saphyr::from_str(&contents).with_context(|| format!("Failed to parse rules YAML: {:?}", canonical))
+        Self::parse(&contents).with_context(|| format!("Failed to parse rules YAML: {:?}", canonical))
+    }
+
+    /// Parse rules YAML, refusing a mapping that repeats a key: a duplicate would silently
+    /// replace an earlier rule or filter list instead of failing the load.
+    pub fn parse(yaml: &str) -> Result<Self> {
+        let mut options = serde_saphyr::Options::default();
+        options.duplicate_keys = serde_saphyr::options::DuplicateKeyPolicy::Error;
+        Ok(serde_saphyr::from_str_with_options(yaml, options)?)
     }
 }
 
