@@ -150,9 +150,75 @@ pub struct MessageQueue {
     channel: Arc<RwLock<Option<Channel>>>,
     reconnect_mutex: tokio::sync::Mutex<()>,
     url: String,
+    target: BrokerTarget,
     max_retries: u32,
     exchange_prefix: String,
     pacer: SharedPacer,
+}
+
+/// Where and as whom a connection is made: everything a failed connect should name, and
+/// nothing secret. The password and the URL it came in are deliberately not kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BrokerTarget {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) vhost: String,
+    pub(crate) user: String,
+}
+
+impl BrokerTarget {
+    pub(crate) fn from_url(url: &str) -> Result<Self> {
+        let parsed = Url::parse(url).context("Failed to parse AMQP URL")?;
+        let decode = |raw: &str| urlencoding::decode(raw).map(|v| v.into_owned()).unwrap_or_else(|_| raw.to_string());
+        let vhost = match parsed.path().strip_prefix('/') {
+            None | Some("") => "/".to_string(),
+            Some(raw) => decode(raw),
+        };
+        let user = if parsed.username().is_empty() {
+            "guest".to_string()
+        } else {
+            decode(parsed.username())
+        };
+        let default_port = if parsed.scheme() == "amqps" { 5671 } else { 5672 };
+        Ok(Self { host: parsed.host_str().unwrap_or("").to_string(), port: parsed.port().unwrap_or(default_port), vhost, user })
+    }
+
+    /// `host:port, vhost '/', user 'groovemap'`
+    pub(crate) fn describe(&self) -> String {
+        format!("{}:{}, vhost '{}', user '{}'", self.host, self.port, self.vhost, self.user)
+    }
+
+    /// Wrap a connect failure with the target, and when the broker turned the credentials
+    /// away, say so. RabbitMQ answers a wrong user or password either with `ACCESS_REFUSED` or
+    /// by closing the socket during the handshake, which lapin reports only as "connection
+    /// closed"; both read as an authentication refusal here.
+    pub(crate) fn connect_error(&self, err: lapin::Error) -> anyhow::Error {
+        let refused = Self::is_auth_refusal(&err);
+        let cause = anyhow::Error::new(err);
+        if refused {
+            cause.context(format!(
+                "authentication refused for user '{}' (broker {}:{}, vhost '{}'): check the user, its password and its permissions on the vhost",
+                self.user, self.host, self.port, self.vhost
+            ))
+        } else {
+            cause.context(format!("Failed to establish AMQP connection to {}", self.describe()))
+        }
+    }
+
+    fn is_auth_refusal(err: &lapin::Error) -> bool {
+        use lapin::ErrorKind;
+        match err.kind() {
+            ErrorKind::ProtocolError(e) => {
+                let text = e.to_string().to_uppercase();
+                (text.contains("ACCESS") && text.contains("REFUSED")) || text.contains("403")
+            }
+            ErrorKind::IOError(e) => {
+                matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe)
+            }
+            ErrorKind::InvalidConnectionState(state) => matches!(format!("{state:?}").as_str(), "Closed" | "Closing"),
+            _ => false,
+        }
+    }
 }
 
 impl MessageQueue {
@@ -174,6 +240,7 @@ impl MessageQueue {
             connection: Arc::new(RwLock::new(None)),
             channel: Arc::new(RwLock::new(None)),
             reconnect_mutex: tokio::sync::Mutex::new(()),
+            target: BrokerTarget::from_url(&normalized_url)?,
             url: normalized_url,
             max_retries,
             exchange_prefix: exchange_prefix.to_string(),
@@ -217,7 +284,7 @@ impl MessageQueue {
                     if retry_count >= self.max_retries {
                         return Err(e).context("Failed to connect to AMQP broker after retries");
                     }
-                    warn!("⚠️ Failed to connect to AMQP (attempt {}/{}): {}", retry_count, self.max_retries, e);
+                    warn!("⚠️ Failed to connect to AMQP (attempt {}/{}): {:#}", retry_count, self.max_retries, e);
                     sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }
@@ -226,7 +293,7 @@ impl MessageQueue {
     }
 
     async fn try_connect(&self) -> Result<()> {
-        let conn = Connection::connect(&self.url, ConnectionProperties::default()).await.context("Failed to establish AMQP connection")?;
+        let conn = Connection::connect(&self.url, ConnectionProperties::default()).await.map_err(|e| self.target.connect_error(e))?;
 
         let channel = conn.create_channel().await.context("Failed to create AMQP channel")?;
 
@@ -497,8 +564,8 @@ impl MessagePublisher for MessageQueue {
         let mut errors = Vec::new();
         for data_type in data_types {
             if let Err(e) = self.publish(Message::ExtractionComplete(message.clone()), *data_type).await {
-                error!("❌ Failed to send extraction_complete to {}: {}", data_type, e);
-                errors.push(format!("{}: {}", data_type, e));
+                error!("❌ Failed to send extraction_complete to {}: {:#}", data_type, e);
+                errors.push(format!("{}: {:#}", data_type, e));
             }
         }
 
@@ -523,13 +590,13 @@ impl MessagePublisher for MessageQueue {
         if let Some(channel) = self.channel.write().await.take()
             && let Err(e) = channel.close(200, "Normal shutdown".into()).await
         {
-            warn!("⚠️ Failed to close AMQP channel cleanly: {}", e);
+            warn!("⚠️ Failed to close AMQP channel cleanly: {:#}", e);
         }
 
         if let Some(conn) = self.connection.write().await.take()
             && let Err(e) = conn.close(200, "Normal shutdown".into()).await
         {
-            warn!("⚠️ Failed to close AMQP connection cleanly: {}", e);
+            warn!("⚠️ Failed to close AMQP connection cleanly: {:#}", e);
         }
 
         info!("🔌 AMQP connection closed");

@@ -81,7 +81,7 @@ impl HealthServer {
 
         let listener = tokio::net::TcpListener::bind(addr).await?;
         axum::serve(listener, app).await.map_err(|e| {
-            error!("Health server error: {}", e);
+            error!("Health server error: {:#}", e);
             e.into()
         })
     }

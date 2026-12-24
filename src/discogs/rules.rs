@@ -728,7 +728,7 @@ impl FlaggedRecordWriter {
         let type_dir = self.base_dir.join(data_type); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
 
         if let Err(e) = fs::create_dir_all(&type_dir) {
-            tracing::warn!("⚠️ Failed to create flagged directory {:?}: {}", type_dir, e);
+            tracing::warn!("⚠️ Failed to create flagged directory {:?}: {:#}", type_dir, e);
             return;
         }
 
@@ -743,12 +743,12 @@ impl FlaggedRecordWriter {
                 if let Some(xml_bytes) = raw_xml {
                     let xml_path = type_dir.join(format!("{}.xml", safe_id));
                     if let Err(e) = fs::write(&xml_path, xml_bytes) {
-                        tracing::warn!("⚠️ Failed to write flagged XML {:?}: {}", xml_path, e);
+                        tracing::warn!("⚠️ Failed to write flagged XML {:?}: {:#}", xml_path, e);
                     }
                 }
                 let json_path = type_dir.join(format!("{}.json", safe_id));
                 if let Err(e) = fs::write(&json_path, serde_json::to_string_pretty(parsed_json).unwrap_or_default()) {
-                    tracing::warn!("⚠️ Failed to write flagged JSON {:?}: {}", json_path, e);
+                    tracing::warn!("⚠️ Failed to write flagged JSON {:?}: {:#}", json_path, e);
                 }
                 self.written_records.insert(record_key);
             }
@@ -764,7 +764,7 @@ impl FlaggedRecordWriter {
                     self.jsonl_writers.insert(data_type.to_string(), BufWriter::new(file));
                 }
                 Err(e) => {
-                    tracing::warn!("⚠️ Failed to open violations.jsonl {:?}: {}", jsonl_path, e);
+                    tracing::warn!("⚠️ Failed to open violations.jsonl {:?}: {:#}", jsonl_path, e);
                     return;
                 }
             }
@@ -782,7 +782,7 @@ impl FlaggedRecordWriter {
             "timestamp": chrono::Utc::now().to_rfc3339(),
         });
         if let Err(e) = writeln!(writer, "{}", serde_json::to_string(&entry).unwrap_or_default()) {
-            tracing::warn!("⚠️ Failed to write violation entry: {}", e);
+            tracing::warn!("⚠️ Failed to write violation entry: {:#}", e);
         }
     }
 
@@ -791,7 +791,7 @@ impl FlaggedRecordWriter {
         let type_dir = self.base_dir.join(data_type); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
 
         if let Err(e) = fs::create_dir_all(&type_dir) {
-            tracing::warn!("\u{26a0}\u{fe0f} Failed to create flagged directory {:?}: {}", type_dir, e);
+            tracing::warn!("\u{26a0}\u{fe0f} Failed to create flagged directory {:?}: {:#}", type_dir, e);
             return;
         }
 
@@ -803,12 +803,12 @@ impl FlaggedRecordWriter {
             if let Some(xml_bytes) = raw_xml {
                 let xml_path = type_dir.join(format!("{}.xml", safe_id));
                 if let Err(e) = fs::write(&xml_path, xml_bytes) {
-                    tracing::warn!("\u{26a0}\u{fe0f} Failed to write flagged XML {:?}: {}", xml_path, e);
+                    tracing::warn!("\u{26a0}\u{fe0f} Failed to write flagged XML {:?}: {:#}", xml_path, e);
                 }
             }
             let json_path = type_dir.join(format!("{}.json", safe_id));
             if let Err(e) = fs::write(&json_path, serde_json::to_string_pretty(parsed_json).unwrap_or_default()) {
-                tracing::warn!("\u{26a0}\u{fe0f} Failed to write flagged JSON {:?}: {}", json_path, e);
+                tracing::warn!("\u{26a0}\u{fe0f} Failed to write flagged JSON {:?}: {:#}", json_path, e);
             }
             self.written_records.insert(record_key);
         }
@@ -821,7 +821,7 @@ impl FlaggedRecordWriter {
                     self.skip_jsonl_writers.insert(data_type.to_string(), BufWriter::new(file));
                 }
                 Err(e) => {
-                    tracing::warn!("\u{26a0}\u{fe0f} Failed to open skipped.jsonl {:?}: {}", jsonl_path, e);
+                    tracing::warn!("\u{26a0}\u{fe0f} Failed to open skipped.jsonl {:?}: {:#}", jsonl_path, e);
                     return;
                 }
             }
@@ -838,7 +838,7 @@ impl FlaggedRecordWriter {
             "timestamp": chrono::Utc::now().to_rfc3339(),
         });
         if let Err(e) = writeln!(writer, "{}", serde_json::to_string(&entry).unwrap_or_default()) {
-            tracing::warn!("\u{26a0}\u{fe0f} Failed to write skip entry: {}", e);
+            tracing::warn!("\u{26a0}\u{fe0f} Failed to write skip entry: {:#}", e);
         }
     }
 
@@ -881,12 +881,12 @@ impl FlaggedRecordWriter {
             // is built from operator config in `new()` — neither is user input.
             let type_dir = self.base_dir.join(data_type); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
             if let Err(e) = fs::create_dir_all(&type_dir) {
-                tracing::warn!("⚠️ Failed to create flagged directory {:?}: {}", type_dir, e);
+                tracing::warn!("⚠️ Failed to create flagged directory {:?}: {:#}", type_dir, e);
                 continue;
             }
             let report_path = type_dir.join("report.txt"); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
             if let Err(e) = fs::write(&report_path, &summary) {
-                tracing::warn!("⚠️ Failed to write quality report {:?}: {}", report_path, e);
+                tracing::warn!("⚠️ Failed to write quality report {:?}: {:#}", report_path, e);
             }
         }
     }

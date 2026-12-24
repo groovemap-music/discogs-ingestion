@@ -177,7 +177,7 @@ pub fn init_metrics(service_name: &str) -> Option<SdkMeterProvider> {
         Err(e) => {
             // The endpoint is misconfigured, not the application. Log once and run without
             // metrics rather than taking the extractor down.
-            warn!("⚠️ OpenTelemetry metrics disabled — failed to build OTLP exporter: {}", e);
+            warn!("⚠️ OpenTelemetry metrics disabled — failed to build OTLP exporter: {:#}", e);
             return None;
         }
     };
@@ -227,16 +227,16 @@ pub async fn shutdown_metrics(provider: Option<SdkMeterProvider>) {
 
     let flush_and_stop = tokio::task::spawn_blocking(move || {
         if let Err(e) = provider.force_flush() {
-            warn!("⚠️ Failed to flush OpenTelemetry metrics on shutdown: {}", e);
+            warn!("⚠️ Failed to flush OpenTelemetry metrics on shutdown: {:#}", e);
         }
         if let Err(e) = provider.shutdown() {
-            warn!("⚠️ Failed to shut down the OpenTelemetry meter provider: {}", e);
+            warn!("⚠️ Failed to shut down the OpenTelemetry meter provider: {:#}", e);
         }
     });
 
     match tokio::time::timeout(SHUTDOWN_TIMEOUT, flush_and_stop).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => warn!("⚠️ OpenTelemetry shutdown task failed: {}", e),
+        Ok(Err(e)) => warn!("⚠️ OpenTelemetry shutdown task failed: {:#}", e),
         Err(_) => warn!("⚠️ OpenTelemetry shutdown did not finish within {:?} — exiting anyway", SHUTDOWN_TIMEOUT),
     }
 }
@@ -520,7 +520,7 @@ pub fn init_traces(service_name: &str) -> Option<SdkTracerProvider> {
     let exporter = match opentelemetry_otlp::SpanExporter::builder().with_http().with_protocol(opentelemetry_otlp::Protocol::HttpBinary).build() {
         Ok(exporter) => exporter,
         Err(e) => {
-            warn!("⚠️ OpenTelemetry traces disabled — failed to build OTLP exporter: {}", e);
+            warn!("⚠️ OpenTelemetry traces disabled — failed to build OTLP exporter: {:#}", e);
             return None;
         }
     };
@@ -562,16 +562,16 @@ pub async fn shutdown_traces(provider: Option<SdkTracerProvider>) {
 
     let flush_and_stop = tokio::task::spawn_blocking(move || {
         if let Err(e) = provider.force_flush() {
-            warn!("⚠️ Failed to flush OpenTelemetry spans on shutdown: {}", e);
+            warn!("⚠️ Failed to flush OpenTelemetry spans on shutdown: {:#}", e);
         }
         if let Err(e) = provider.shutdown() {
-            warn!("⚠️ Failed to shut down the OpenTelemetry tracer provider: {}", e);
+            warn!("⚠️ Failed to shut down the OpenTelemetry tracer provider: {:#}", e);
         }
     });
 
     match tokio::time::timeout(SHUTDOWN_TIMEOUT, flush_and_stop).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => warn!("⚠️ OpenTelemetry trace shutdown task failed: {}", e),
+        Ok(Err(e)) => warn!("⚠️ OpenTelemetry trace shutdown task failed: {:#}", e),
         Err(_) => warn!("⚠️ OpenTelemetry trace shutdown did not finish within {:?} — exiting anyway", SHUTDOWN_TIMEOUT),
     }
 }
