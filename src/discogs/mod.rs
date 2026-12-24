@@ -10,6 +10,7 @@ pub mod local_manifest;
 pub mod media;
 pub mod normalize;
 pub mod parser;
+pub mod retention;
 pub mod rules;
 
 use anyhow::{Context, Result};
@@ -124,6 +125,7 @@ pub async fn process_discogs_data(
     match decision {
         ProcessingDecision::Skip => {
             info!("✅ Version {} already processed, skipping", version);
+            apply_retention(&config, &version).await;
             let mut s = state.write().await;
             s.extraction_status = ExtractionStatus::Completed;
             return Ok(true);
@@ -259,6 +261,9 @@ pub async fn process_discogs_data(
             }
         }
 
+        if broadcast_ok {
+            apply_retention(&config, &version).await;
+        }
         let mut s = state.write().await;
         s.extraction_status = if broadcast_ok {
             ExtractionStatus::Completed
@@ -429,6 +434,8 @@ pub async fn process_discogs_data(
         let mut sm = state_marker_arc.lock().await;
         sm.complete_extraction();
         sm.save(&marker_path).await?;
+        drop(sm);
+        apply_retention(&config, &version).await;
     }
 
     // Update extraction status based on result
@@ -438,6 +445,14 @@ pub async fn process_discogs_data(
     }
 
     Ok(success)
+}
+
+/// Delete dump versions older than the newest `DISCOGS_KEEP_VERSIONS` complete ones. A failure
+/// is logged and never fails the extraction: the data was already published.
+async fn apply_retention(config: &ExtractorConfig, version: &str) {
+    if let Err(e) = retention::prune_old_versions(&config.discogs_root, config.keep_versions, version).await {
+        warn!("⚠️ Discogs retention failed: {:#}", e);
+    }
 }
 
 /// Process a single file

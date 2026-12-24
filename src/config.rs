@@ -9,6 +9,7 @@ use crate::generated::catalog_contract::DEFAULT_EXCHANGE_PREFIX;
 pub const CONTROL_SETTINGS: &[(&str, &str, &str)] = &[
     ("HEALTH_PORT", "8000", "Port of the HTTP control server."),
     ("HEALTH_BIND", "127.0.0.1", "Address the control server listens on (the image sets 0.0.0.0)."),
+    ("DISCOGS_KEEP_VERSIONS", "2", "Complete dump versions to keep in DISCOGS_ROOT; older complete versions are deleted. Must be 1 or more."),
     ("TRIGGER_TOKEN", "unset", "Bearer token POST /trigger requires; TRIGGER_TOKEN_FILE reads it from a file. Unset disables /trigger."),
 ];
 
@@ -47,6 +48,25 @@ pub struct ExtractorConfig {
     /// malformed record.
     #[serde(default)]
     pub max_malformed_records: u64,
+    /// How many complete dump versions to keep in `DISCOGS_ROOT` (`DISCOGS_KEEP_VERSIONS`).
+    /// Once a version is fully extracted, older complete versions beyond this many are deleted.
+    /// At least 1; the default 2 keeps the previous month for a rollback.
+    #[serde(default = "default_keep_versions")]
+    pub keep_versions: usize,
+}
+
+fn default_keep_versions() -> usize {
+    2
+}
+
+/// Parse `DISCOGS_KEEP_VERSIONS`: unset gives the default, anything that is not a whole number
+/// of at least 1 is an error, so a typo cannot silently delete (or keep) every dump.
+fn parse_keep_versions(raw: Option<&str>) -> Result<usize> {
+    let Some(raw) = raw else { return Ok(default_keep_versions()) };
+    match raw.trim().parse::<i64>() {
+        Ok(n) if n >= 1 => Ok(n as usize),
+        _ => anyhow::bail!("DISCOGS_KEEP_VERSIONS must be a whole number of 1 or more, got {:?}", raw),
+    }
 }
 
 impl Default for ExtractorConfig {
@@ -66,6 +86,7 @@ impl Default for ExtractorConfig {
             data_quality_rules: None,
             discogs_exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
             max_malformed_records: 0,
+            keep_versions: default_keep_versions(),
         }
     }
 }
@@ -118,6 +139,8 @@ impl ExtractorConfig {
         // also the strictest limit, so a typo fails files loudly instead of hiding lost records.
         let max_malformed_records = std::env::var("DISCOGS_MAX_MALFORMED_RECORDS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
 
+        let keep_versions = parse_keep_versions(std::env::var("DISCOGS_KEEP_VERSIONS").ok().as_deref())?;
+
         let health_port = std::env::var("HEALTH_PORT").unwrap_or_else(|_| "8000".to_string()).parse::<u16>().unwrap_or(8000);
         // An unparsable address falls back to loopback, the safe choice, not to every interface.
         let health_bind = std::env::var("HEALTH_BIND")
@@ -145,6 +168,7 @@ impl ExtractorConfig {
             data_quality_rules,
             discogs_exchange_prefix,
             max_malformed_records,
+            keep_versions,
         })
     }
 }
