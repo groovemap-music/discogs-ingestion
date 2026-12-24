@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio::sync::RwLock;
 
+#[path = "support/wire_keys.rs"]
+mod wire_keys;
+
 const CONTRACT_ROOT: &str = "contracts/extractor-smoke/v1";
 
 #[derive(Default)]
@@ -37,8 +40,12 @@ impl CapturingPublisher {
         self.completions.lock().unwrap().clone()
     }
 
+    /// The published events, each checked first as bytes: parsing into a `Value` would hide a
+    /// repeated key, which a strict consumer rejects.
     fn events(&self) -> Vec<Value> {
-        self.payloads.lock().unwrap().iter().map(|payload| serde_json::from_slice(payload).unwrap()).collect()
+        let payloads = self.payloads.lock().unwrap();
+        payloads.iter().for_each(|payload| wire_keys::assert_clean_wire_keys(payload));
+        payloads.iter().map(|payload| serde_json::from_slice(payload).unwrap()).collect()
     }
 }
 

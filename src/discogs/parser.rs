@@ -504,12 +504,12 @@ impl XmlParser {
                                 // Get ID - try @id first (attribute), then id (child element)
                                 let id = obj.get("@id").or_else(|| obj.get("id")).and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
 
-                                // For releases/masters with @id attribute, the old pyextractor
-                                // added a synthetic "id" field alongside @id. We skip that now
-                                // because DataMessage.id carries the record ID, and
-                                // #[serde(flatten)] would produce duplicate "id" JSON keys.
-                                // For artists/labels that use <id> child elements (no @id),
-                                // "id" is real data from the XML and must be preserved.
+                                // For releases/masters with an @id attribute, the old pyextractor
+                                // added a synthetic "id" field alongside @id; drop any such child
+                                // so the attribute is the one id. Artists and labels carry theirs
+                                // as an <id> child (no @id), kept here as record data. Either way
+                                // the normalized record holds `id`, and the hash covers it;
+                                // DataMessage's serializer writes it once, in the envelope.
                                 let mut final_obj = obj;
                                 if final_obj.contains_key("@id") {
                                     final_obj.remove("id");

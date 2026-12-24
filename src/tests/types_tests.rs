@@ -112,6 +112,28 @@ fn test_message_serialization() {
     assert_eq!(deserialized.sha256, "abc");
 }
 
+/// A normalized record holds its id as `data["id"]` too; the envelope writes it once.
+#[test]
+fn a_data_event_writes_the_record_id_once() {
+    let data = json!({"id": "123", "name": "Aphex Twin", "aliases": [{"id": "7", "name": "AFX"}]});
+    let message = Message::Data(DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data, raw_xml: None });
+
+    let wire = serde_json::to_string(&message).unwrap();
+    assert_eq!(wire, r#"{"type":"data","id":"123","sha256":"abc","aliases":[{"id":"7","name":"AFX"}],"name":"Aphex Twin"}"#);
+
+    // Read back, the id lands in the envelope only, and writing it again gives the same bytes.
+    let Message::Data(read) = serde_json::from_str::<Message>(&wire).unwrap() else { panic!("expected a data event") };
+    assert_eq!(read.id, "123");
+    assert_eq!(read.data, json!({"aliases": [{"id": "7", "name": "AFX"}], "name": "Aphex Twin"}));
+    assert_eq!(serde_json::to_string(&Message::Data(read)).unwrap(), wire);
+}
+
+#[test]
+fn a_data_event_rejects_a_record_that_is_not_an_object() {
+    let message = DataMessage { id: "1".to_string(), sha256: String::new(), data: json!(["not", "a", "record"]), raw_xml: None };
+    assert!(serde_json::to_string(&message).is_err());
+}
+
 #[test]
 fn test_file_complete_message() {
     let msg = FileCompleteMessage {

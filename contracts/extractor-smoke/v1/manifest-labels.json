@@ -13,14 +13,14 @@
   "input": {
     "path": "discogs_20000101_labels.xml.gz",
     "media_type": "application/gzip",
-    "sha256": "89343c01d1bc73a9cb8efd3e9ea371368715873c47e766b805e8889b04b30f7c",
+    "sha256": "53b8f35f744c24b0afe6bea87a29de7194c0bc31aadefe2aa05cdb9fa51e6e3e",
     "data_type": "labels",
     "records": 1
   },
   "expected_event_stream": {
     "path": "expected-events-labels.ndjson",
     "media_type": "application/x-ndjson",
-    "sha256": "4b779b0c0e2b355ad43059e3f8ede2fd7a8959042eecc904f52721cfe5ffbee1",
+    "sha256": "8d41d59851618f19a346de6086da2c270e04d1ee06e53e1c80cc912a0beef796",
     "events": 2,
     "exchange": "groovemap-discogs-labels"
   },
