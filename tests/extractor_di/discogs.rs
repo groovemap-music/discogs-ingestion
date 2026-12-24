@@ -298,12 +298,21 @@ async fn test_process_discogs_data_empty_files() {
     let mock_mq = MockMessagePublisher::new();
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
 
-    let result =
-        extractor::extractor::process_discogs_data(config, state, shutdown, Arc::new(AtomicBool::new(false)), false, &mut mock_dl, factory, None)
-            .await;
+    let result = extractor::extractor::process_discogs_data(
+        config,
+        state.clone(),
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+        false,
+        &mut mock_dl,
+        factory,
+        None,
+    )
+    .await;
 
-    assert!(result.is_ok());
-    assert!(result.unwrap());
+    // No files is a failed run, visible in /health, not a successful one.
+    assert!(result.is_err());
+    assert_eq!(state.read().await.extraction_status, ExtractionStatus::Failed);
 }
 
 #[tokio::test]
