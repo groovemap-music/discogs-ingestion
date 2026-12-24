@@ -276,6 +276,10 @@ pub async fn process_discogs_data(
     let semaphore = Arc::new(tokio::sync::Semaphore::new(config.max_workers)); // Limit concurrent files
     let mut tasks = Vec::new();
     let state_marker_arc = Arc::new(tokio::sync::Mutex::new(state_marker));
+    let declared_counts: HashMap<String, u64> = pending_files
+        .iter()
+        .filter_map(|file| downloader.declared_record_count(file).map(|count| (file.clone(), count)))
+        .collect();
 
     for (idx, file) in pending_files.iter().enumerate() {
         debug!("📋 Spawning task {} for file: {}", idx, file);
@@ -288,6 +292,7 @@ pub async fn process_discogs_data(
         let mq_factory = mq_factory.clone();
         let compiled_rules = compiled_rules.clone();
         let shutdown_flag = shutdown_flag.clone();
+        let declared = declared_counts.get(&file).copied();
 
         let task: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async move {
             let _permit = semaphore.acquire().await?;
@@ -305,7 +310,7 @@ pub async fn process_discogs_data(
                 .await
                 .context("Failed to connect to message queue")?;
 
-            process_single_file(&file, config, state, state_marker_arc.clone(), marker_path.clone(), mq, compiled_rules).await?;
+            process_single_file_expecting(&file, config, state, state_marker_arc.clone(), marker_path.clone(), mq, compiled_rules, declared).await?;
 
             info!("✅ Completed processing: {}", file);
             Ok(())
@@ -444,6 +449,41 @@ pub async fn process_single_file(
     marker_path: PathBuf,
     mq: Arc<dyn MessagePublisher>,
     compiled_rules: Option<Arc<CompiledRulesConfig>>,
+) -> Result<()> {
+    process_single_file_expecting(file_name, config, state, state_marker, marker_path, mq, compiled_rules, None).await
+}
+
+/// The mismatch message when a file's parsed record count differs from its manifest's declared
+/// count, or `None` when they agree.
+///
+/// The declared count is the number of records in the dump file. A record the parser read is
+/// counted whether or not it was published afterwards: records dropped on purpose by the
+/// `DATA_QUALITY_RULES` skip rules still count as parsed (the parser counts them before the
+/// rules run), and a malformed record the parser had to drop counts as present in the file
+/// (the separate `DISCOGS_MAX_MALFORMED_RECORDS` limit governs those). So the check is
+/// `records + malformed_records == declared`.
+pub(crate) fn declared_count_mismatch(file_name: &str, declared: u64, summary: &parser::ParseSummary) -> Option<String> {
+    let parsed = summary.records + summary.malformed_records;
+    (parsed != declared).then(|| {
+        format!(
+            "{file_name}: manifest declares {declared} record(s) but {parsed} were parsed ({} well-formed, {} malformed)",
+            summary.records, summary.malformed_records
+        )
+    })
+}
+
+/// [`process_single_file`], also checking the parsed record count against the count the input's
+/// manifest declared (`expected_records`) before the file is announced complete.
+#[allow(clippy::too_many_arguments)]
+pub async fn process_single_file_expecting(
+    file_name: &str,
+    config: Arc<ExtractorConfig>,
+    state: Arc<RwLock<ExtractorState>>,
+    state_marker: Arc<tokio::sync::Mutex<StateMarker>>,
+    marker_path: PathBuf,
+    mq: Arc<dyn MessagePublisher>,
+    compiled_rules: Option<Arc<CompiledRulesConfig>>,
+    expected_records: Option<u64>,
 ) -> Result<()> {
     // Extract data type from filename
     let data_type = extract_data_type(file_name).ok_or_else(|| anyhow::anyhow!("Invalid file format: {}", file_name))?;
@@ -620,6 +660,20 @@ pub async fn process_single_file(
             }
         }
         if let Some(reason) = over_limit {
+            error!("❌ Failing Discogs {} extraction: {}", data_type, reason);
+            anyhow::bail!(reason);
+        }
+
+        // The manifest's declared count must match what was parsed. A mismatch means the dump is
+        // not what the manifest describes, so fail here: before file_complete and
+        // extraction_complete go out, and with the file left not Completed in the marker so a
+        // rerun reprocesses it instead of treating the version as done.
+        if let Some(reason) = expected_records.and_then(|declared| declared_count_mismatch(file_name, declared, &summary)) {
+            {
+                let mut marker = state_marker.lock().await;
+                marker.processing_phase.errors.push(reason.clone());
+                marker.save(&marker_path).await?;
+            }
             error!("❌ Failing Discogs {} extraction: {}", data_type, reason);
             anyhow::bail!(reason);
         }

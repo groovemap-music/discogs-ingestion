@@ -434,6 +434,7 @@ async fn run_completion_broadcast(files: &[&str], send: std::result::Result<(), 
     let slot: Arc<std::sync::Mutex<Option<StateMarker>>> = Arc::default();
     let listed: Vec<crate::types::S3FileInfo> = names.iter().map(|name| crate::types::S3FileInfo { name: name.clone(), size: 1 }).collect();
     let mut source = downloader::MockDataSource::new();
+    source.expect_declared_record_count().returning(|_| None);
     source.expect_list_s3_files().returning(move || Ok(listed.clone()));
     source.expect_get_latest_monthly_files().returning(|files| Ok(files.to_vec()));
     let slot_set = slot.clone();

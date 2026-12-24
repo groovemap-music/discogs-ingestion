@@ -110,3 +110,11 @@ async fn changed_source_is_reverified_before_listing() {
     let error = source.list_s3_files().await.unwrap_err();
     assert!(error.to_string().contains("checksum mismatch"));
 }
+
+#[tokio::test]
+async fn declared_record_count_is_exposed_for_the_manifest_file_only() {
+    let output = TempDir::new().unwrap();
+    let source = LocalManifestSource::from_manifest(&fixture_path("manifest.json"), output.path().to_path_buf()).await.unwrap();
+    assert_eq!(source.declared_record_count("discogs_20000101_releases.xml.gz"), Some(fixture_manifest()["input"]["records"].as_u64().unwrap()));
+    assert_eq!(source.declared_record_count("discogs_20000101_artists.xml.gz"), None);
+}
