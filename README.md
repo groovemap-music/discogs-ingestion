@@ -89,6 +89,7 @@ Numeric values for `PERIODIC_CHECK_DAYS`, `MAX_WORKERS`, `BATCH_SIZE`, `QUEUE_SI
 | `QUEUE_SIZE` | `5000` | Internal queue size. |
 | `PROGRESS_LOG_INTERVAL` | `1000` | Records between progress log lines. |
 | `STATE_SAVE_INTERVAL` | `5000` | Records between [state-marker checkpoints](docs/state-marker-periodic-updates.md). |
+| `PUBLISH_MAX_RECORDS_PER_SEC` | `1500` | Publish pacing in records per second, across all files. Consumers write roughly 530 to 800 records a second, so publishing faster only fills RabbitMQ queues. `0` disables pacing; an empty or unparsable value falls back to `1500`. See [publish rate](docs/publish-rate.md). |
 | `DISCOGS_MAX_MALFORMED_RECORDS` | `0` | Malformed records a dump file may have and still count as extracted. A file with more fails, so it is not announced complete; see [Malformed records](docs/extraction.md#malformed-records). An unparsable value falls back to `0`. |
 | `DATA_QUALITY_RULES` | unset | Path to an [extraction rules](docs/extraction-rules-guide.md) YAML file (or `--data-quality-rules`). |
 | `FORCE_REPROCESS` | `false` | Reprocess every file on startup (or `-f` / `--force-reprocess`). |
