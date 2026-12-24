@@ -453,8 +453,48 @@ impl Downloader {
             }
         }
 
-        warn!("No complete version found with all expected data files");
-        Ok(Vec::new())
+        // No listed version is complete. That is a failed check, not a quiet success: when the
+        // listing markup changes so that one link stops matching, every month looks one file
+        // short and an `Ok(empty)` here would report success forever while ingesting nothing.
+        // An incomplete *newest* month alone never reaches this point (an older complete month
+        // is used above, and Discogs uploading the newest one is normal); only "no complete
+        // month at all" does, which is what a broken scraper looks like.
+        Err(anyhow::anyhow!("{}", Self::describe_no_complete_version(files, &ids)))
+    }
+
+    /// Explain why no complete dump set was found: how many links parsed in total, and, for the
+    /// newest version, which of the five expected file types matched and which did not.
+    fn describe_no_complete_version(files: &[S3FileInfo], ids: &std::collections::HashMap<String, Vec<S3FileInfo>>) -> String {
+        const EXPECTED: [&str; 5] = ["artists", "labels", "masters", "releases", "CHECKSUM"];
+
+        let Some(newest) = ids.keys().max() else {
+            return format!(
+                "No complete Discogs dump set found: {} listing links parsed, none with a discogs_<date>_<type> name; \
+                 the listing markup or the link patterns have probably changed",
+                files.len()
+            );
+        };
+
+        let found: Vec<&str> = EXPECTED.iter().copied().filter(|kind| ids[newest].iter().any(|f| Self::file_kind(&f.name) == Some(*kind))).collect();
+        let missing: Vec<&str> = EXPECTED.iter().copied().filter(|kind| !found.contains(kind)).collect();
+
+        format!(
+            "No complete Discogs dump set found: {} listing links parsed across {} versions; newest version {} has {} of 5 files \
+             (matched: [{}], missing: [{}]); the listing markup or the link patterns have probably changed",
+            files.len(),
+            ids.len(),
+            newest,
+            ids[newest].len(),
+            found.join(", "),
+            missing.join(", ")
+        )
+    }
+
+    /// The file-type part of `discogs_<date>_<type>.<ext>`, e.g. `artists` or `CHECKSUM`.
+    fn file_kind(name: &str) -> Option<&str> {
+        let basename = std::path::Path::new(name).file_name().and_then(|f| f.to_str())?;
+        let tail = basename.splitn(3, '_').nth(2)?;
+        Some(tail.split('.').next().unwrap_or(tail))
     }
 
     /// Locate the CHECKSUM entry sharing the same version id as `data_files`, among the

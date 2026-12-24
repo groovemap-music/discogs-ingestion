@@ -253,8 +253,12 @@ fn test_get_latest_monthly_files_no_complete_set() {
         S3FileInfo { name: "data/discogs_20241201_CHECKSUM.txt".to_string(), size: 100 },
     ];
 
-    let result = downloader.get_latest_monthly_files(&files).unwrap();
-    assert!(result.is_empty());
+    let err = downloader.get_latest_monthly_files(&files).unwrap_err().to_string();
+    assert!(err.contains("No complete Discogs dump set found"), "{err}");
+    assert!(err.contains("3 listing links parsed"), "{err}");
+    assert!(err.contains("newest version 20241201 has 3 of 5 files"), "{err}");
+    assert!(err.contains("matched: [artists, labels, CHECKSUM]"), "{err}");
+    assert!(err.contains("missing: [masters, releases]"), "{err}");
 }
 
 #[test]
@@ -358,9 +362,10 @@ fn test_get_latest_monthly_files_empty_input() {
     let temp_dir = TempDir::new().unwrap();
     let downloader = tokio::runtime::Runtime::new().unwrap().block_on(Downloader::new(temp_dir.path().to_path_buf())).unwrap();
 
+    // A listing that parsed to zero links means the scraper broke: always a failure.
     let files: Vec<S3FileInfo> = vec![];
-    let result = downloader.get_latest_monthly_files(&files).unwrap();
-    assert!(result.is_empty());
+    let err = downloader.get_latest_monthly_files(&files).unwrap_err().to_string();
+    assert!(err.contains("0 listing links parsed"), "{err}");
 }
 
 #[tokio::test]

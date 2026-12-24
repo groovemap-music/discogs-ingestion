@@ -77,10 +77,12 @@ pub async fn process_discogs_data(
     let latest_files = downloader.get_latest_monthly_files(&available_files)?;
 
     if latest_files.is_empty() {
-        warn!("⚠️ No data files found");
+        // Nothing to process is a failed check, never a success: a source that yields no
+        // files has stopped delivering (for the public listing, the page markup changed).
+        error!("❌ No data files found: the source listed no complete dump set");
         let mut s = state.write().await;
-        s.extraction_status = ExtractionStatus::Completed;
-        return Ok(true);
+        s.extraction_status = ExtractionStatus::Failed;
+        return Err(anyhow::anyhow!("No complete Discogs dump set found: the source listed no data files"));
     }
 
     // Extract version from first filename

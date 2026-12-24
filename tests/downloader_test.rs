@@ -185,8 +185,8 @@ async fn test_get_latest_monthly_files_incomplete_set() {
         S3FileInfo { name: "data/discogs_20241201_CHECKSUM.txt".to_string(), size: 100 },
     ];
 
-    let result = downloader.get_latest_monthly_files(&files).unwrap();
-    assert_eq!(result.len(), 0, "Should return empty for incomplete set");
+    let err = downloader.get_latest_monthly_files(&files).unwrap_err();
+    assert!(err.to_string().contains("No complete Discogs dump set found"), "an incomplete set must fail, not succeed empty: {err}");
 }
 
 #[tokio::test]
@@ -656,4 +656,52 @@ async fn test_download_discogs_data_with_mockito() {
     assert!(result.is_ok(), "Download should succeed: {:?}", result);
     let files = result.unwrap();
     assert!(files.len() >= 4, "Should download at least 4 files, got {}", files.len());
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Listing-page fixtures. These are RECONSTRUCTED from the link format the scraper's regexes
+// describe, NOT recorded from data.discogs.com (see tests/fixtures/discogs_listing/README.md).
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Serve the fixture listing (index + the 2026 page; 2025 is empty) and run the scraper plus
+/// version selection against it.
+async fn select_from_fixture(year_page: &str) -> anyhow::Result<Vec<S3FileInfo>> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/discogs_listing");
+    let index = std::fs::read_to_string(dir.join("index.html")).unwrap();
+    let year = std::fs::read_to_string(dir.join(year_page)).unwrap();
+
+    let mut server = mockito::Server::new_async().await;
+    let _m1 = server.mock("GET", "/").with_status(200).with_body(index).create_async().await;
+    let _m2 = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year).create_async().await;
+    let _m3 = server.mock("GET", "/?prefix=data%2F2025%2F").with_status(200).with_body("<html></html>").create_async().await;
+
+    let temp_dir = TempDir::new().unwrap();
+    let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), format!("{}/", server.url())).await.unwrap();
+    let files = downloader.list_s3_files().await?;
+    downloader.get_latest_monthly_files(&files)
+}
+
+#[tokio::test]
+async fn test_listing_fixture_complete_set_parses_to_five_files() {
+    let selected = select_from_fixture("year_2026_complete.html").await.unwrap();
+    let mut names: Vec<String> = selected.iter().map(|f| f.name.clone()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["artists", "labels", "masters", "releases"].map(|t| format!("data/2026/discogs_20260201_{t}.xml.gz")),
+        "newest complete month: its four data files (the fifth is its CHECKSUM)"
+    );
+}
+
+#[tokio::test]
+async fn test_listing_fixture_incomplete_newest_month_uses_older_complete_month() {
+    let selected = select_from_fixture("year_2026_newest_incomplete.html").await.unwrap();
+    assert_eq!(selected.len(), 4);
+    assert!(selected.iter().all(|f| f.name.contains("discogs_20260101_")), "Discogs still uploading the newest month: use the complete one");
+}
+
+#[tokio::test]
+async fn test_listing_fixture_changed_markup_is_a_failure_not_success() {
+    let err = select_from_fixture("year_2026_markup_changed.html").await.unwrap_err().to_string();
+    assert!(err.contains("No files found on Discogs website"), "zero parsed links must fail the run: {err}");
 }
