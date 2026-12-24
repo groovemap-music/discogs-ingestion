@@ -49,6 +49,14 @@ pub trait DataSource: Send + Sync {
     async fn download_discogs_data(&mut self) -> Result<Vec<String>>;
     fn set_state_marker(&mut self, state_marker: StateMarker, marker_path: PathBuf);
     fn take_state_marker(&mut self) -> Option<StateMarker>;
+
+    /// The record count the input's manifest declares for `file_name`, when it declares one.
+    ///
+    /// A run checks the file's parsed count against it before announcing the file complete.
+    /// Sources without a manifest (the public Discogs download) declare nothing.
+    fn declared_record_count(&self, _file_name: &str) -> Option<u64> {
+        None
+    }
 }
 
 impl Downloader {

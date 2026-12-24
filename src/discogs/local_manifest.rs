@@ -45,6 +45,7 @@ pub struct LocalManifestSource {
     source_path: PathBuf,
     file_name: String,
     expected_sha256: String,
+    declared_records: u64,
     size: u64,
     state_marker: Option<StateMarker>,
     marker_path: Option<PathBuf>,
@@ -97,6 +98,7 @@ impl LocalManifestSource {
             source_path,
             file_name,
             expected_sha256: manifest.input.sha256,
+            declared_records: manifest.input.records,
             size: metadata.len(),
             state_marker: None,
             marker_path: None,
@@ -216,6 +218,10 @@ impl DataSource for LocalManifestSource {
 
     fn take_state_marker(&mut self) -> Option<StateMarker> {
         self.state_marker.take()
+    }
+
+    fn declared_record_count(&self, file_name: &str) -> Option<u64> {
+        (file_name == self.file_name).then_some(self.declared_records)
     }
 }
 

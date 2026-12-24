@@ -3,7 +3,9 @@
 use extractor::config::ExtractorConfig;
 use extractor::discogs_downloader::MockDataSource;
 use extractor::extractor::DefaultMessageQueueFactory;
-use extractor::extractor::{ExtractionStatus, ExtractorState, message_publisher, process_discogs_data, process_single_file};
+use extractor::extractor::{
+    ExtractionStatus, ExtractorState, message_publisher, process_discogs_data, process_single_file, process_single_file_expecting,
+};
 use extractor::message_queue::MockMessagePublisher;
 use extractor::rules::{CompiledRulesConfig, RulesConfig};
 use extractor::state_marker::{PhaseStatus, ProcessingDecision, StateMarker};
@@ -286,6 +288,7 @@ async fn test_process_discogs_data_empty_files() {
     let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl.expect_list_s3_files().times(1).returning(|| Ok(vec![]));
     mock_dl.expect_get_latest_monthly_files().times(1).returning(|_| Ok(vec![]));
 
@@ -323,6 +326,7 @@ async fn test_process_discogs_data_skip_when_already_complete() {
     marker.save(&marker_path).await.unwrap();
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl.expect_list_s3_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
@@ -367,6 +371,7 @@ async fn test_process_discogs_data_force_reprocess_bypasses_skip() {
     marker.save(&marker_path).await.unwrap();
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl.expect_list_s3_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
@@ -430,6 +435,7 @@ async fn test_process_discogs_data_take_state_marker_none() {
     let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl.expect_list_s3_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
@@ -472,6 +478,7 @@ async fn test_process_discogs_data_no_data_files() {
     let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl.expect_list_s3_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
@@ -520,6 +527,7 @@ async fn test_process_discogs_data_all_files_already_processed() {
     marker.complete_file_processing("discogs_20260101_artists.xml.gz", 1000);
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl.expect_list_s3_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
@@ -582,6 +590,7 @@ async fn test_process_discogs_data_mq_factory_create_fails_on_all_processed() {
     marker.complete_file_processing("discogs_20260101_artists.xml.gz", 1000);
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl.expect_list_s3_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
@@ -640,6 +649,7 @@ async fn test_process_discogs_data_mq_factory_create_fails_on_all_processed() {
 /// all-files-already-processed tests above.
 fn mock_dl_returning_marker(marker: StateMarker) -> MockDataSource {
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl.expect_list_s3_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
@@ -765,6 +775,7 @@ async fn test_process_discogs_data_resumed_record_counts_from_persisted_progress
     assert_eq!(marker.processing_phase.status, PhaseStatus::InProgress);
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl.expect_list_s3_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
@@ -840,6 +851,7 @@ async fn test_process_discogs_data_all_processed_extraction_complete_send_fails(
     marker.complete_file_processing("discogs_20260101_artists.xml.gz", 1000);
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
         .expect_list_s3_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
@@ -1065,6 +1077,7 @@ async fn test_process_discogs_data_reprocess_decision() {
     marker.save(&marker_path).await.unwrap();
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
         .expect_list_s3_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
@@ -1113,6 +1126,7 @@ async fn test_process_discogs_data_end_to_end_success() {
     let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
         .expect_list_s3_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
@@ -1170,6 +1184,7 @@ async fn test_process_discogs_data_shutdown_before_files_does_not_finalize() {
     // The run bails out before touching the downloader at all:
     // starting a multi-GB download under shutdown guarantees a SIGKILL mid-transfer.
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
         .expect_list_s3_files()
         .times(0)
@@ -1224,6 +1239,7 @@ async fn test_process_discogs_data_end_to_end_with_rules() {
     let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
         .expect_list_s3_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
@@ -1287,6 +1303,7 @@ async fn test_process_discogs_data_extraction_complete_failure() {
     let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
         .expect_list_s3_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
@@ -1339,6 +1356,7 @@ async fn test_process_discogs_data_mq_factory_create_fails_at_extraction_complet
     let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
         .expect_list_s3_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
@@ -1412,6 +1430,7 @@ async fn test_process_discogs_data_multiple_files() {
     let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl.expect_list_s3_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
@@ -1464,6 +1483,7 @@ async fn test_process_discogs_data_version_extraction_failure() {
     let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
         .expect_list_s3_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/invalidfilename".to_string(), size: 1000 }]));
@@ -1491,6 +1511,7 @@ async fn test_process_discogs_data_list_s3_files_failure() {
     let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl.expect_list_s3_files().returning(|| Err(anyhow::anyhow!("HTTP timeout")));
 
     let mock_mq = MockMessagePublisher::new();
@@ -1513,6 +1534,7 @@ async fn test_process_discogs_data_download_failure() {
     let shutdown = Arc::new(tokio::sync::Notify::new());
 
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
         .expect_list_s3_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
@@ -1667,6 +1689,7 @@ async fn run_discogs(
     let listed: Vec<S3FileInfo> = files.iter().map(|f| S3FileInfo { name: f.to_string(), size: 1000 }).collect();
     let names: Vec<String> = files.iter().map(|f| f.to_string()).collect();
     let mut mock_dl = MockDataSource::new();
+    mock_dl.expect_declared_record_count().returning(|_| None);
     let listed_clone = listed.clone();
     mock_dl.expect_list_s3_files().returning(move || Ok(listed_clone.clone()));
     mock_dl.expect_get_latest_monthly_files().returning(move |_| Ok(listed.clone()));
@@ -1771,4 +1794,93 @@ async fn test_extraction_complete_is_never_sent_with_a_zero_count() {
     assert!(!result.unwrap(), "the run must report failure");
     assert!(sent.is_empty(), "extraction_complete must not carry a zero count: {sent:?}");
     assert_eq!(state.read().await.extraction_status, ExtractionStatus::Failed);
+}
+
+// ── Manifest declared record count ───────────────────────────────────────────
+
+const TWO_ARTISTS_FILE: &str = "discogs_20260101_artists.xml.gz";
+const TWO_ARTISTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<artists>
+    <artist id="1"><name>Kept</name></artist>
+    <artist id="2"><name>Dropped by rule</name></artist>
+</artists>"#;
+
+/// Run a two-record file with `declared` as the manifest's count; returns the result, the
+/// marker and how many `send_file_complete` calls were made.
+async fn run_with_declared(declared: Option<u64>, rules: Option<Arc<CompiledRulesConfig>>) -> (anyhow::Result<()>, StateMarker, usize) {
+    let temp_dir = TempDir::new().unwrap();
+    create_gzipped_xml_file(temp_dir.path(), TWO_ARTISTS_FILE, TWO_ARTISTS);
+    let config = Arc::new(test_config(temp_dir.path()));
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let state_marker = Arc::new(Mutex::new(StateMarker::new("20260101".to_string())));
+    let marker_path = temp_dir.path().join("marker.json");
+
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = sent.clone();
+    let mut mock_mq = MockMessagePublisher::new();
+    mock_mq.expect_setup_exchange().returning(|_| Ok(()));
+    mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
+    mock_mq.expect_send_file_complete().returning(move |_, _, _, _| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    mock_mq.expect_close().returning(|| Ok(()));
+    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+
+    let result = process_single_file_expecting(TWO_ARTISTS_FILE, config, state, state_marker.clone(), marker_path.clone(), mq, rules, declared).await;
+    let saved = StateMarker::load(&marker_path).await.unwrap().expect("marker saved");
+    drop(state_marker);
+    (result, saved, sent.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn test_declared_count_above_parsed_fails_before_file_complete() {
+    let (result, marker, sent) = run_with_declared(Some(5), None).await;
+    let err = format!("{:#}", result.expect_err("declared 5 / parsed 2 must fail"));
+    assert!(err.contains(TWO_ARTISTS_FILE) && err.contains("declares 5") && err.contains("2 were parsed"), "unexpected error: {err}");
+    assert_eq!(sent, 0, "file_complete must not be sent for a mismatched file");
+    assert_ne!(marker.processing_phase.progress_by_file[TWO_ARTISTS_FILE].status, PhaseStatus::Completed);
+    assert!(marker.processing_phase.errors.iter().any(|e| e.contains("declares 5")), "{:?}", marker.processing_phase.errors);
+}
+
+#[tokio::test]
+async fn test_declared_count_below_parsed_fails() {
+    let (result, _, sent) = run_with_declared(Some(1), None).await;
+    assert!(result.is_err());
+    assert_eq!(sent, 0);
+}
+
+#[tokio::test]
+async fn test_declared_count_equal_to_parsed_passes() {
+    let (result, marker, sent) = run_with_declared(Some(2), None).await;
+    result.unwrap();
+    assert_eq!(sent, 1);
+    assert_eq!(marker.processing_phase.progress_by_file[TWO_ARTISTS_FILE].status, PhaseStatus::Completed);
+}
+
+#[tokio::test]
+async fn test_no_declared_count_is_unchecked() {
+    let (result, _, sent) = run_with_declared(None, None).await;
+    result.unwrap();
+    assert_eq!(sent, 1);
+}
+
+/// A record dropped on purpose by a skip rule was still parsed, so it counts toward the
+/// declared total: declared 2 passes although only 1 record is published.
+#[tokio::test]
+async fn test_records_skipped_by_rules_count_as_parsed() {
+    let rules = compile_test_rules(
+        r#"
+skip_records:
+  artists:
+    - field: name
+      contains: "dropped by rule"
+      reason: test skip
+"#,
+    );
+    let (result, _, sent) = run_with_declared(Some(2), Some(rules.clone())).await;
+    result.unwrap();
+    assert_eq!(sent, 1);
+    let (result, _, _) = run_with_declared(Some(1), Some(rules)).await;
+    assert!(result.is_err(), "the skipped record is still parsed, so declaring 1 must fail");
 }
