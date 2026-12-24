@@ -14,7 +14,7 @@ pub mod retention;
 pub mod rules;
 
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -337,15 +337,19 @@ pub async fn process_discogs_data(
 
     // Wait for all tasks
     let mut success = true;
+    let mut failed_files: Vec<String> = Vec::new();
     for (i, task) in tasks.into_iter().enumerate() {
+        let file = pending_files.get(i).cloned().unwrap_or_else(|| format!("task {i}"));
         match task.await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 error!("❌ File processing failed: {:#}", e);
+                failed_files.push(file);
                 success = false;
             }
             Err(e) => {
                 error!("❌ Task {} panicked: {:#}", i, e);
+                failed_files.push(file);
                 success = false;
             }
         }
@@ -385,9 +389,6 @@ pub async fn process_discogs_data(
     // Log completion and send extraction_complete only if all tasks succeeded
     {
         let s = state.read().await;
-        info!("🎉 All processing complete! Finished files: {:?}", s.completed_files);
-        info!("📊 Final statistics: {} total records extracted", s.extraction_progress.total());
-
         if success {
             // Build per-type record counts from the PERSISTED per-file progress, NOT the
             // per-run ExtractionProgress. That counter is reset at the top of every
@@ -431,6 +432,12 @@ pub async fn process_discogs_data(
         }
     }
 
+    // Summarise only now: a failed extraction_complete broadcast above also flips `success`.
+    {
+        let s = state.read().await;
+        log_run_summary(success, shutdown_requested, &failed_files, &s.completed_files, s.extraction_progress.total());
+    }
+
     // Mark extraction complete in state marker only after extraction_complete was sent
     if success {
         let mut sm = state_marker_arc.lock().await;
@@ -447,6 +454,32 @@ pub async fn process_discogs_data(
     }
 
     Ok(success)
+}
+
+/// Names joined for a log line, sorted, or `none` when empty (a bare `{}` reads as a bug).
+fn describe_files<'a>(files: impl IntoIterator<Item = &'a String>) -> String {
+    let mut names: Vec<&str> = files.into_iter().map(String::as_str).collect();
+    names.sort_unstable();
+    if names.is_empty() { "none".to_string() } else { names.join(", ") }
+}
+
+/// End-of-processing summary. The success lines are logged only for a run that succeeded; a
+/// failed or interrupted run logs one error/warn summary instead, so the log tail never claims
+/// completion right after errors.
+fn log_run_summary(success: bool, shutdown_requested: bool, failed_files: &[String], finished: &HashSet<String>, records: u64) {
+    if success {
+        info!("🎉 All processing complete! Finished files: {}", describe_files(finished));
+        info!("📊 Final statistics: {} total records extracted", records);
+    } else if shutdown_requested {
+        warn!("🛑 Run interrupted: finished files: {}; records extracted so far: {}", describe_files(finished), records);
+    } else {
+        error!(
+            "❌ Run failed: failed files: {}; finished files: {}; records extracted so far: {}",
+            describe_files(failed_files),
+            describe_files(finished),
+            records
+        );
+    }
 }
 
 /// Delete dump versions older than the newest `DISCOGS_KEEP_VERSIONS` complete ones. A failure

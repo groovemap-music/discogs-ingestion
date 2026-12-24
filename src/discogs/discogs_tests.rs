@@ -770,3 +770,60 @@ async fn test_periodic_loop_retries_failed_trigger_with_same_force_flag() {
     assert!(calls[0].force && calls[1].force, "the retry repeats the trigger's force_reprocess: {calls:?}");
     assert!(!calls[2].force, "after the forced run succeeds, periodic checks do not force: {calls:?}");
 }
+
+// ── End-of-run summary ───────────────────────────────────────────────────────
+
+#[derive(Clone, Default)]
+struct SummaryLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SummaryLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SummaryLog {
+    type Writer = SummaryLog;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn summary_logs(success: bool, shutdown: bool, failed: &[&str], finished: &[&str], records: u64) -> String {
+    let log = SummaryLog::default();
+    let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).with_ansi(false).with_writer(log.clone()).finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let failed: Vec<String> = failed.iter().map(|f| f.to_string()).collect();
+    let finished: HashSet<String> = finished.iter().map(|f| f.to_string()).collect();
+    log_run_summary(success, shutdown, &failed, &finished, records);
+    String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
+}
+
+#[test]
+fn successful_run_logs_success_lines_with_real_file_names() {
+    let out = summary_logs(true, false, &[], &["b_labels.xml.gz", "a_artists.xml.gz"], 42);
+    assert!(out.contains("All processing complete! Finished files: a_artists.xml.gz, b_labels.xml.gz"), "{out}");
+    assert!(out.contains("42 total records extracted"), "{out}");
+    assert!(!out.contains("Run failed"), "{out}");
+}
+
+#[test]
+fn failed_run_never_logs_success_lines_and_logs_one_error_summary() {
+    let out = summary_logs(false, false, &["c_releases.xml.gz"], &[], 1);
+    assert!(!out.contains("All processing complete"), "{out}");
+    assert!(!out.contains("Final statistics"), "{out}");
+    assert!(out.contains("ERROR"), "{out}");
+    assert!(out.contains("failed files: c_releases.xml.gz; finished files: none; records extracted so far: 1"), "{out}");
+}
+
+#[test]
+fn interrupted_run_is_not_reported_as_complete_or_failed() {
+    let out = summary_logs(false, true, &[], &["a_artists.xml.gz"], 7);
+    assert!(!out.contains("All processing complete"), "{out}");
+    assert!(!out.contains("ERROR"), "{out}");
+    assert!(out.contains("interrupted"), "{out}");
+}
