@@ -129,7 +129,7 @@ fn test_extract_data_type() {
 }
 
 #[test]
-fn test_extract_data_type_rejects_musicbrainz_filenames() {
+fn test_extract_data_type_rejects_non_discogs_filenames() {
     assert_eq!(extract_data_type("artist.jsonl.xz"), None);
     assert_eq!(extract_data_type("release-group.jsonl.xz"), None);
     assert_eq!(extract_data_type("mbdump-artist.jsonl.xz"), None);

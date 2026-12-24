@@ -1,8 +1,8 @@
 // Additional integration tests for discogs_downloader module
 // Tests S3 file listing, metadata handling, and download logic
 
-use extractor::discogs_downloader::Downloader;
-use extractor::types::{LocalFileInfo, S3FileInfo};
+use discogs_ingestion::discogs_downloader::Downloader;
+use discogs_ingestion::types::{LocalFileInfo, S3FileInfo};
 use std::collections::HashMap;
 use tempfile::TempDir;
 
@@ -449,11 +449,11 @@ async fn test_metadata_json_format() {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// HTTP-based list_s3_files tests using mockito
+// HTTP-based list_dump_files tests using mockito
 // ──────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn test_list_s3_files_scraping_with_valid_data() {
+async fn test_list_dump_files_scraping_with_valid_data() {
     let temp_dir = TempDir::new().unwrap();
 
     let mut server = mockito::Server::new_async().await;
@@ -485,7 +485,7 @@ async fn test_list_s3_files_scraping_with_valid_data() {
         .await;
 
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
-    let files = downloader.list_s3_files().await.unwrap();
+    let files = downloader.list_dump_files().await.unwrap();
 
     assert_eq!(files.len(), 5, "Should find 5 files (4 data + 1 checksum)");
     assert!(files.iter().any(|f| f.name.contains("artists")));
@@ -496,7 +496,7 @@ async fn test_list_s3_files_scraping_with_valid_data() {
 }
 
 #[tokio::test]
-async fn test_list_s3_files_no_files_found() {
+async fn test_list_dump_files_no_files_found() {
     let temp_dir = TempDir::new().unwrap();
 
     let mut server = mockito::Server::new_async().await;
@@ -517,7 +517,7 @@ async fn test_list_s3_files_no_files_found() {
         .await;
 
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
-    let result = downloader.list_s3_files().await;
+    let result = downloader.list_dump_files().await;
 
     assert!(result.is_err(), "Should return error when no files found");
     let err_msg = format!("{}", result.err().unwrap());
@@ -525,7 +525,7 @@ async fn test_list_s3_files_no_files_found() {
 }
 
 #[tokio::test]
-async fn test_list_s3_files_no_year_directories() {
+async fn test_list_dump_files_no_year_directories() {
     let temp_dir = TempDir::new().unwrap();
 
     let mut server = mockito::Server::new_async().await;
@@ -536,7 +536,7 @@ async fn test_list_s3_files_no_year_directories() {
     let _main_mock = server.mock("GET", "/").with_status(200).with_body(main_html).create_async().await;
 
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
-    let result = downloader.list_s3_files().await;
+    let result = downloader.list_dump_files().await;
 
     assert!(result.is_err(), "Should return error when no year directories found");
     let err_msg = format!("{}", result.err().unwrap());
@@ -544,7 +544,7 @@ async fn test_list_s3_files_no_year_directories() {
 }
 
 #[tokio::test]
-async fn test_list_s3_files_caching() {
+async fn test_list_dump_files_caching() {
     let temp_dir = TempDir::new().unwrap();
 
     let mut server = mockito::Server::new_async().await;
@@ -568,11 +568,11 @@ async fn test_list_s3_files_caching() {
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
 
     // First call — scrapes
-    let files1 = downloader.list_s3_files().await.unwrap();
+    let files1 = downloader.list_dump_files().await.unwrap();
     assert_eq!(files1.len(), 5);
 
     // Second call — should use cache (mocks expect only 1 call each)
-    let files2 = downloader.list_s3_files().await.unwrap();
+    let files2 = downloader.list_dump_files().await.unwrap();
     assert_eq!(files2.len(), 5);
 }
 
@@ -677,7 +677,7 @@ async fn select_from_fixture(year_page: &str) -> anyhow::Result<Vec<S3FileInfo>>
 
     let temp_dir = TempDir::new().unwrap();
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), format!("{}/", server.url())).await.unwrap();
-    let files = downloader.list_s3_files().await?;
+    let files = downloader.list_dump_files().await?;
     downloader.get_latest_monthly_files(&files)
 }
 

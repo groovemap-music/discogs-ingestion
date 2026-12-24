@@ -1,8 +1,8 @@
 use anyhow::Result;
 use clap::Parser;
-use extractor::discogs::rules;
-use extractor::discogs::rules::RulesConfig;
-use extractor::{config::ExtractorConfig, discogs, health::HealthServer, logging::EnvironmentJson, runtime, telemetry};
+use discogs_ingestion::discogs::rules;
+use discogs_ingestion::discogs::rules::RulesConfig;
+use discogs_ingestion::{config::ExtractorConfig, discogs, health::HealthServer, logging::EnvironmentJson, runtime, telemetry};
 use std::sync::Arc;
 use tokio::signal;
 use tokio::sync::Mutex;
@@ -14,7 +14,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 /// GrooveMap catalog ingestion for Discogs.
 #[derive(Parser, Debug)]
-#[clap(author, version, about, long_about = None, after_help = extractor::config::env_help())]
+#[clap(author, version, about, long_about = None, after_help = discogs_ingestion::config::env_help())]
 struct Args {
     /// Force reprocess all files
     #[clap(short, long, env = "FORCE_REPROCESS", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false)]
@@ -233,8 +233,7 @@ async fn apply_failure_cooldown(cooldown: FailureCooldown<'_>) {
     }
 }
 
-/// Startup banner text reflecting the actual resolved `--source` mode, instead of a
-/// hardcoded "Discogs" claim regardless of which extractor container is running.
+/// Startup banner text.
 fn startup_banner_message() -> &'static str {
     "🚀 Starting GrooveMap discogs-ingestion"
 }
@@ -361,7 +360,7 @@ async fn relay_shutdown_signals(
 }
 
 /// Tracing target of this binary's own events (its crate name, `discogs-ingestion` with `-` as `_`).
-/// Library modules log under `extractor::…`; `main.rs` logs under this target.
+/// The library and `main.rs` share this crate-name target, so one directive covers both.
 const BINARY_TARGET: &str = "discogs_ingestion";
 
 /// Build tracing filter string from Python-style log level
@@ -375,7 +374,7 @@ fn build_tracing_filter(log_level: &str) -> String {
         _ => "info",
     };
     let lapin_level = if rust_level == "debug" { "info" } else { "warn" };
-    format!("extractor={0},{BINARY_TARGET}={0},lapin={1}", rust_level, lapin_level)
+    format!("{BINARY_TARGET}={0},lapin={1}", rust_level, lapin_level)
 }
 
 #[cfg(test)]

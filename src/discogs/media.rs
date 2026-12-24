@@ -96,7 +96,7 @@ struct DiscogsVocabulary {
 }
 
 /// The document as vendored. Sections this producer does not consume (`values`,
-/// `musicbrainz`, `license`) are ignored rather than rejected.
+/// other-provider sections, `license`) are ignored rather than rejected.
 #[derive(Debug, Deserialize)]
 struct TaxonomyDocument {
     taxonomy_version: String,
@@ -147,8 +147,8 @@ pub struct ItemSource {
 
 /// One entry per source medium entry, in source order.
 ///
-/// `position` and `track_count` are MusicBrainz-only and always `null` here; they are part
-/// of the shape so a block means the same thing whichever producer wrote it.
+/// `position` and `track_count` are not populated from Discogs formats and are always `null`
+/// here; they are part of the shape so a block means the same thing whichever producer wrote it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MediaItem {
     pub family: Option<String>,

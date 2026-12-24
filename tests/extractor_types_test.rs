@@ -1,6 +1,6 @@
 //! Tests for DataType and ExtractionProgress
 
-use extractor::types::DataType;
+use discogs_ingestion::types::DataType;
 use std::str::FromStr;
 
 #[test]
@@ -40,7 +40,7 @@ fn test_data_type_all_conversions() {
 
 #[test]
 fn test_extraction_progress_default() {
-    use extractor::types::ExtractionProgress;
+    use discogs_ingestion::types::ExtractionProgress;
 
     let progress = ExtractionProgress::default();
 
@@ -53,7 +53,7 @@ fn test_extraction_progress_default() {
 
 #[test]
 fn test_extraction_progress_increment_all_types() {
-    use extractor::types::ExtractionProgress;
+    use discogs_ingestion::types::ExtractionProgress;
 
     let mut progress = ExtractionProgress { artists: 100, labels: 200, masters: 300, releases: 400 };
 
@@ -103,7 +103,7 @@ fn test_data_type_case_insensitive_parsing() {
 
 #[test]
 fn test_extraction_progress_large_numbers() {
-    use extractor::types::ExtractionProgress;
+    use discogs_ingestion::types::ExtractionProgress;
 
     let progress = ExtractionProgress { artists: 1_000_000, labels: 500_000, masters: 750_000, releases: 2_000_000 };
 

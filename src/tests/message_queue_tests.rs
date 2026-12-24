@@ -27,12 +27,12 @@ fn test_exchange_names_custom_prefix() {
         url: String::new(),
         target: BrokerTarget::from_url("amqp://localhost:5672").unwrap(),
         max_retries: 1,
-        exchange_prefix: "groovemap-musicbrainz".to_string(),
+        exchange_prefix: "groovemap-test".to_string(),
         pacer: None,
     };
-    assert_eq!(mq.exchange_name(DataType::Artists), "groovemap-musicbrainz-artists");
-    assert_eq!(mq.exchange_name(DataType::Labels), "groovemap-musicbrainz-labels");
-    assert_eq!(mq.exchange_name(DataType::Releases), "groovemap-musicbrainz-releases");
+    assert_eq!(mq.exchange_name(DataType::Artists), "groovemap-test-artists");
+    assert_eq!(mq.exchange_name(DataType::Labels), "groovemap-test-labels");
+    assert_eq!(mq.exchange_name(DataType::Releases), "groovemap-test-releases");
 }
 
 #[test]

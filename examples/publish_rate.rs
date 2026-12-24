@@ -7,8 +7,8 @@
 //!
 //! Declares `<queues>` durable quorum queues bound to the fanout exchange, publishes
 //! `<messages>` real release events through `MessageQueue::publish_batch`, then prints the rate.
-use extractor::message_queue::{MessagePublisher, MessageQueue};
-use extractor::types::{DataMessage, DataType};
+use discogs_ingestion::message_queue::{MessagePublisher, MessageQueue};
+use discogs_ingestion::types::{DataMessage, DataType};
 use lapin::{
     Connection, ConnectionProperties,
     options::*,
@@ -43,7 +43,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let files: usize = a.get(6).map(|v| v.parse()).transpose()?.unwrap_or(1);
-    let pacer = extractor::message_queue::pacer_from_env();
+    let pacer = discogs_ingestion::message_queue::pacer_from_env();
     let mut queues_mq = vec![];
     for _ in 0..files {
         let q = MessageQueue::new_with_pacer(&url, 3, &prefix, pacer.clone()).await?;

@@ -1,6 +1,6 @@
 //! Tests for extractor utility functions
 
-use extractor::types::DataType;
+use discogs_ingestion::types::DataType;
 use std::str::FromStr;
 
 #[test]

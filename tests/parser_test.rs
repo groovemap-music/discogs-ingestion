@@ -1,8 +1,8 @@
 // Additional integration tests for parser module
 // Tests edge cases, error handling, and complex XML structures
 
-use extractor::parser::{MALFORMED_RECORD_SAMPLE, ParseSummary, XmlParser};
-use extractor::types::DataType;
+use discogs_ingestion::parser::{MALFORMED_RECORD_SAMPLE, ParseSummary, XmlParser};
+use discogs_ingestion::types::DataType;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde_json::json;
@@ -762,7 +762,7 @@ async fn test_parse_fails_when_every_record_is_malformed() {
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// Parse `xml` as a dump of `data_type` and return the result and every published record.
-async fn parse_records(data_type: DataType, xml: &str) -> (anyhow::Result<ParseSummary>, Vec<extractor::types::DataMessage>) {
+async fn parse_records(data_type: DataType, xml: &str) -> (anyhow::Result<ParseSummary>, Vec<discogs_ingestion::types::DataMessage>) {
     let temp_file = gzip_to_temp_file(xml);
     let (sender, mut receiver) = mpsc::channel(64);
     let drain = tokio::spawn(async move {
@@ -782,7 +782,7 @@ fn counts(summary: ParseSummary) -> (u64, u64) {
     (summary.records, summary.malformed_records)
 }
 
-fn ids(records: &[extractor::types::DataMessage]) -> Vec<&str> {
+fn ids(records: &[discogs_ingestion::types::DataMessage]) -> Vec<&str> {
     records.iter().map(|r| r.id.as_str()).collect()
 }
 

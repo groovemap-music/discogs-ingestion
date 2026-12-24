@@ -132,7 +132,7 @@ pub trait MessagePublisher: Send + Sync {
     async fn publish(&self, message: Message, data_type: DataType) -> Result<()>;
     async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> Result<()>;
     /// Announce a file as extracted. `skipped_lines` is the file's malformed records, dropped
-    /// and never published (the field name is shared with the MusicBrainz producer).
+    /// and never published.
     async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()>;
     async fn send_extraction_complete(
         &self,
@@ -251,7 +251,7 @@ impl MessageQueue {
         Ok(mq)
     }
 
-    /// Normalize AMQP URL to ensure compatibility with Python extractor
+    /// Normalize AMQP URL to ensure compatibility with the AMQP clients that consume it
     ///
     /// Handles the case where a trailing slash in the URL (e.g., amqp://host:5672/)
     /// should be interpreted as the default vhost "/" rather than an empty vhost.

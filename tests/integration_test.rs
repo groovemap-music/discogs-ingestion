@@ -8,7 +8,7 @@ async fn test_config_from_env() {
     }
 
     // This should not panic
-    let _config = extractor::config::ExtractorConfig::from_env();
+    let _config = discogs_ingestion::config::ExtractorConfig::from_env();
 
     // Clean up
     unsafe {
@@ -20,7 +20,7 @@ async fn test_config_from_env() {
 
 #[tokio::test]
 async fn test_data_type_conversion() {
-    use extractor::types::DataType;
+    use discogs_ingestion::types::DataType;
     use std::str::FromStr;
 
     assert_eq!(DataType::from_str("artists"), Ok(DataType::Artists));
@@ -32,7 +32,7 @@ async fn test_data_type_conversion() {
 
 #[tokio::test]
 async fn test_extraction_progress() {
-    use extractor::types::{DataType, ExtractionProgress};
+    use discogs_ingestion::types::{DataType, ExtractionProgress};
 
     let mut progress = ExtractionProgress::default();
     assert_eq!(progress.total(), 0);

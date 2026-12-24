@@ -1,7 +1,7 @@
-//! Provider-neutral runtime services shared by both ingestion paths.
+//! Provider-neutral runtime services for the ingestion loop.
 //!
-//! This module owns only mechanics that have identical semantics for Discogs and
-//! MusicBrainz. Provider acquisition, parsing, transformation, and orchestration
+//! This module owns only mechanics that have identical semantics for every provider.
+//! Provider acquisition, parsing, transformation, and orchestration
 //! must remain outside this boundary.
 
 use anyhow::{Context, Result};
@@ -340,7 +340,7 @@ pub(crate) async fn reset_status_after_failed_check(state: &Arc<RwLock<Extractor
 /// processing code cannot await the `Notify` directly without stealing the signal from the loop's
 /// outer `select!`. The monitor parks on the `Notify` once (before any multi-hour work) and records
 /// the shutdown in a flag that processing code polls between files without side effects. Shared by
-/// both the Discogs and MusicBrainz loops.
+/// the Discogs loop.
 pub(crate) fn spawn_shutdown_flag_monitor(shutdown: Arc<tokio::sync::Notify>) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     let flag_for_monitor = flag.clone();
@@ -360,7 +360,7 @@ pub(crate) fn spawn_shutdown_flag_monitor(shutdown: Arc<tokio::sync::Notify>) ->
 /// operator-requested SIGTERM would then be logged as a failure and hang ~10 min — long past Docker's
 /// stop grace period, so the container is SIGKILLed instead of stopping cleanly, and orchestrators
 /// that key on exit code may restart the service being stopped. A shutdown must therefore
-/// short-circuit to `Ok(())` BEFORE the failure check. Shared by the Discogs and MusicBrainz initial
+/// short-circuit to `Ok(())` BEFORE the failure check. Used by the Discogs initial
 /// runs.
 pub(crate) fn initial_run_outcome(success: bool, shutdown_requested: bool, source_label: &str) -> Result<()> {
     if shutdown_requested {

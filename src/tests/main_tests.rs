@@ -12,35 +12,35 @@ fn local_manifest_mode_is_explicit_and_defaults_off() {
 #[test]
 fn test_build_tracing_filter_debug() {
     let filter = build_tracing_filter("debug");
-    assert_eq!(filter, "extractor=debug,discogs_ingestion=debug,lapin=info");
+    assert_eq!(filter, "discogs_ingestion=debug,lapin=info");
 }
 
 #[test]
 fn test_build_tracing_filter_info() {
     let filter = build_tracing_filter("info");
-    assert_eq!(filter, "extractor=info,discogs_ingestion=info,lapin=warn");
+    assert_eq!(filter, "discogs_ingestion=info,lapin=warn");
 }
 
 #[test]
 fn test_build_tracing_filter_warn() {
     let filter = build_tracing_filter("warn");
-    assert_eq!(filter, "extractor=warn,discogs_ingestion=warn,lapin=warn");
+    assert_eq!(filter, "discogs_ingestion=warn,lapin=warn");
 }
 
 #[test]
 fn test_build_tracing_filter_error() {
     let filter = build_tracing_filter("error");
-    assert_eq!(filter, "extractor=error,discogs_ingestion=error,lapin=warn");
+    assert_eq!(filter, "discogs_ingestion=error,lapin=warn");
 }
 
 #[test]
 fn test_build_tracing_filter_python_levels() {
-    assert_eq!(build_tracing_filter("DEBUG"), "extractor=debug,discogs_ingestion=debug,lapin=info");
-    assert_eq!(build_tracing_filter("INFO"), "extractor=info,discogs_ingestion=info,lapin=warn");
-    assert_eq!(build_tracing_filter("WARNING"), "extractor=warn,discogs_ingestion=warn,lapin=warn");
-    assert_eq!(build_tracing_filter("CRITICAL"), "extractor=error,discogs_ingestion=error,lapin=warn");
-    assert_eq!(build_tracing_filter("INVALID"), "extractor=info,discogs_ingestion=info,lapin=warn");
-    assert_eq!(build_tracing_filter(""), "extractor=info,discogs_ingestion=info,lapin=warn");
+    assert_eq!(build_tracing_filter("DEBUG"), "discogs_ingestion=debug,lapin=info");
+    assert_eq!(build_tracing_filter("INFO"), "discogs_ingestion=info,lapin=warn");
+    assert_eq!(build_tracing_filter("WARNING"), "discogs_ingestion=warn,lapin=warn");
+    assert_eq!(build_tracing_filter("CRITICAL"), "discogs_ingestion=error,lapin=warn");
+    assert_eq!(build_tracing_filter("INVALID"), "discogs_ingestion=info,lapin=warn");
+    assert_eq!(build_tracing_filter(""), "discogs_ingestion=info,lapin=warn");
 }
 
 #[test]

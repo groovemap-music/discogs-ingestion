@@ -717,7 +717,7 @@ async fn test_download_discogs_data_skips_already_downloaded() {
 }
 
 #[tokio::test]
-async fn test_list_s3_files_uses_cache() {
+async fn test_list_dump_files_uses_cache() {
     let temp_dir = TempDir::new().unwrap();
 
     let mut server = mockito::Server::new_async().await;
@@ -743,11 +743,11 @@ async fn test_list_s3_files_uses_cache() {
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
 
     // First call — fetches from server
-    let first_result = downloader.list_s3_files().await.unwrap();
+    let first_result = downloader.list_dump_files().await.unwrap();
     assert_eq!(first_result.len(), 5); // 4 data + 1 checksum
 
     // Second call — should use cache, no additional HTTP requests
-    let second_result = downloader.list_s3_files().await.unwrap();
+    let second_result = downloader.list_dump_files().await.unwrap();
     assert_eq!(second_result.len(), 5);
     assert_eq!(first_result.len(), second_result.len());
 
@@ -862,7 +862,7 @@ async fn test_datasource_set_and_take_state_marker() {
 }
 
 #[tokio::test]
-async fn test_datasource_list_s3_files_via_trait() {
+async fn test_datasource_list_dump_files_via_trait() {
     let temp_dir = TempDir::new().unwrap();
     let mut server = mockito::Server::new_async().await;
     let base_url = format!("{}/", server.url());
@@ -884,7 +884,7 @@ async fn test_datasource_list_s3_files_via_trait() {
     let mut downloader: Box<dyn DataSource> = Box::new(Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap());
 
     // Call through the DataSource trait
-    let files = downloader.list_s3_files().await.unwrap();
+    let files = downloader.list_dump_files().await.unwrap();
     assert_eq!(files.len(), 5);
 }
 
@@ -1052,7 +1052,7 @@ async fn test_year_directory_non_success_skipped_other_years_succeed() {
     let _good_year = server.mock("GET", "/?prefix=data%2F2025%2F").with_status(200).with_body(good_year_html).create_async().await;
 
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
-    let files = downloader.list_s3_files().await.expect("should still succeed despite one bad year");
+    let files = downloader.list_dump_files().await.expect("should still succeed despite one bad year");
 
     // We should only see files from the working year — and we should see them all.
     assert!(!files.is_empty(), "expected files from the working year");
@@ -1223,7 +1223,7 @@ async fn test_year_body_read_failure_is_logged() {
     let base_url = format!("http://{}/", addr);
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
 
-    let files = downloader.list_s3_files().await.expect("a lost year must not fail the whole listing");
+    let files = downloader.list_dump_files().await.expect("a lost year must not fail the whole listing");
     assert!(files.iter().all(|f| f.name.contains("2025")), "only the readable year can contribute files; got {:?}", files);
 
     let logs = capture.contents();

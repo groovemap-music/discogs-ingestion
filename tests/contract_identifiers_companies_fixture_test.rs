@@ -13,8 +13,8 @@
 //! type routes differently, an alias normalises differently, a list sorts differently, or an
 //! unmapped value stops being recorded.
 
-use extractor::discogs::companies::map_discogs_companies;
-use extractor::discogs::identifiers::map_discogs_identifiers;
+use discogs_ingestion::discogs::companies::map_discogs_companies;
+use discogs_ingestion::discogs::identifiers::map_discogs_identifiers;
 use serde_json::{Value, json};
 
 const RELEASES_FIXTURE: &str = include_str!("../contracts/catalog-events/v1/fixtures/discogs-releases.data.json");
