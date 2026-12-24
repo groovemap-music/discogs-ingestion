@@ -27,7 +27,7 @@ async fn landed_manifest_is_accepted_and_staged_only_after_marker_configuration(
     let output = TempDir::new().unwrap();
     let mut source = LocalManifestSource::from_manifest(&fixture_path("manifest.json"), output.path().to_path_buf()).await.unwrap();
 
-    let listed = source.list_s3_files().await.unwrap();
+    let listed = source.list_dump_files().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].name, "discogs_20000101_releases.xml.gz");
     assert_eq!(source.get_latest_monthly_files(&listed).unwrap().len(), 1);
@@ -107,7 +107,7 @@ async fn changed_source_is_reverified_before_listing() {
     let mut source = LocalManifestSource::from_manifest(&manifest_path, output.path().to_path_buf()).await.unwrap();
 
     std::fs::write(directory.path().join("discogs_20000101_releases.xml.gz"), b"changed after validation").unwrap();
-    let error = source.list_s3_files().await.unwrap_err();
+    let error = source.list_dump_files().await.unwrap_err();
     assert!(error.to_string().contains("checksum mismatch"));
 }
 

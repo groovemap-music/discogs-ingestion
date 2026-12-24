@@ -258,7 +258,7 @@ impl StateMarker {
     ///
     /// So: fsync the temp file's contents BEFORE the rename, then fsync the parent
     /// directory AFTER it so the rename itself is durable. The downloader already does
-    /// the equivalent for the dump files it writes (`discogs_downloader.rs`'s
+    /// the equivalent for the dump files it writes (`discogs/downloader.rs`'s
     /// `sync_data`).
     pub async fn save(&mut self, path: &Path) -> Result<()> {
         self.last_updated = Utc::now();
@@ -612,7 +612,7 @@ pub enum ProcessingDecision {
 ///
 /// Discogs filenames are `discogs_<date>_<type>.xml.gz` (e.g., "discogs_20260101_artists.xml.gz"
 /// -> "artists"). The type is taken from the third underscore-delimited segment. Any other
-/// shape, including MusicBrainz names such as "artist.jsonl.xz", returns `None`.
+/// shape, including a non-Discogs name such as "artist.jsonl.xz", returns `None`.
 fn extract_data_type(filename: &str) -> Option<String> {
     filename.split('_').nth(2).and_then(|s| s.split('.').next()).map(str::to_string)
 }

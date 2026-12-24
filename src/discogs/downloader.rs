@@ -44,7 +44,7 @@ pub struct Downloader {
 #[cfg_attr(feature = "test-support", mockall::automock)]
 #[async_trait]
 pub trait DataSource: Send + Sync {
-    async fn list_s3_files(&mut self) -> Result<Vec<S3FileInfo>>;
+    async fn list_dump_files(&mut self) -> Result<Vec<S3FileInfo>>;
     fn get_latest_monthly_files(&self, files: &[S3FileInfo]) -> Result<Vec<S3FileInfo>>;
     async fn download_discogs_data(&mut self) -> Result<Vec<String>>;
     fn set_state_marker(&mut self, state_marker: StateMarker, marker_path: PathBuf);
@@ -106,7 +106,7 @@ impl Downloader {
         fs::create_dir_all(&self.output_directory).await.context("Failed to create output directory")?;
 
         // List available files from S3
-        let available_files = self.list_s3_files().await?;
+        let available_files = self.list_dump_files().await?;
 
         // Get latest monthly dump
         let latest_files = self.get_latest_monthly_files(&available_files)?;
@@ -385,7 +385,7 @@ impl Downloader {
         Ok(ids)
     }
 
-    pub async fn list_s3_files(&mut self) -> Result<Vec<S3FileInfo>> {
+    pub async fn list_dump_files(&mut self) -> Result<Vec<S3FileInfo>> {
         if let Some(ref cached) = self.cached_files {
             debug!("📋 Using cached file list ({} files)", cached.len());
             return Ok(cached.clone());
@@ -859,8 +859,8 @@ fn extract_month_from_filename(filename: &str) -> String {
 
 #[async_trait]
 impl DataSource for Downloader {
-    async fn list_s3_files(&mut self) -> Result<Vec<S3FileInfo>> {
-        Downloader::list_s3_files(self).await
+    async fn list_dump_files(&mut self) -> Result<Vec<S3FileInfo>> {
+        Downloader::list_dump_files(self).await
     }
 
     fn get_latest_monthly_files(&self, files: &[S3FileInfo]) -> Result<Vec<S3FileInfo>> {

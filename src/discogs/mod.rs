@@ -53,7 +53,7 @@ pub async fn process_discogs_data(
     // Record extraction start time for consumer cleanup coordination
     let extraction_started_at = chrono::Utc::now();
 
-    // Mirror of the MusicBrainz guard: never begin a new run (status Running, S3 listing,
+    // Never begin a new run (status Running, dump listing,
     // multi-GB downloads) when shutdown has already been requested.
     if shutdown_flag.load(Ordering::SeqCst) {
         info!("🛑 Shutdown requested, not starting Discogs extraction");
@@ -73,7 +73,7 @@ pub async fn process_discogs_data(
     }
 
     // Get file list to determine version
-    let available_files = downloader.list_s3_files().await.context("Failed to list S3 files")?;
+    let available_files = downloader.list_dump_files().await.context("Failed to list dump files")?;
     let latest_files = downloader.get_latest_monthly_files(&available_files)?;
 
     if latest_files.is_empty() {
@@ -567,7 +567,6 @@ pub async fn process_single_file_expecting(
     // EVERY exit path, not just the success tail. Straight-line `?` propagation used to skip
     // both on any error, leaving a phantom active connection in /metrics until the next run's
     // state reset (periodic_check_days away) and tearing the broker connection down abruptly.
-    // The MusicBrainz loop already removes its entry unconditionally; this matches it.
     let pipeline_result: Result<u64> = async {
         // Create channels for processing pipeline
         let (parse_sender, parse_receiver) = mpsc::channel::<DataMessage>(config.queue_size);

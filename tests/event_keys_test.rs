@@ -10,9 +10,9 @@
 #[path = "support/wire_keys.rs"]
 mod wire_keys;
 
-use extractor::extractor::message_normalizer;
-use extractor::parser::XmlParser;
-use extractor::types::{DataMessage, DataType, Message};
+use discogs_ingestion::extractor::message_normalizer;
+use discogs_ingestion::parser::XmlParser;
+use discogs_ingestion::types::{DataMessage, DataType, Message};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde_json::Value;
@@ -143,7 +143,7 @@ async fn the_content_hash_still_covers_the_record_id() {
     let record = event.as_object_mut().unwrap();
     record.remove("type");
     record.remove("sha256");
-    assert_eq!(extractor::types::calculate_content_hash(&event), published_hash);
+    assert_eq!(discogs_ingestion::types::calculate_content_hash(&event), published_hash);
 }
 
 /// The check itself catches the bytes the broker carried before the fix.

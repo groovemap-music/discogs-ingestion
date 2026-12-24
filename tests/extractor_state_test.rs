@@ -1,7 +1,7 @@
 //! Tests for ExtractorState functionality
 
-use extractor::extractor::{ExtractionStatus, ExtractorState};
-use extractor::types::DataType;
+use discogs_ingestion::extractor::{ExtractionStatus, ExtractorState};
+use discogs_ingestion::types::DataType;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;

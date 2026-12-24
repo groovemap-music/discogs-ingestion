@@ -179,8 +179,7 @@ pub struct FileCompleteMessage {
     /// Malformed records of the file: records that held an XML error, so were dropped and
     /// never published. `total_processed` counts only the records that were sent, so without
     /// this a consumer cannot tell a complete file from one that silently lost records. The
-    /// name is shared with the MusicBrainz producer, whose unit is an unparsable dump line, so
-    /// consumers read one shape. Defaulted so a message from before the field existed still
+    /// name is part of the shared catalog event contract, so consumers read one shape. Defaulted so a message from before the field existed still
     /// deserializes.
     #[serde(default)]
     pub skipped_lines: u64,

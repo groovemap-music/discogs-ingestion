@@ -646,7 +646,7 @@ async fn test_lost_trigger_leaves_a_terminal_failed_status_not_waiting() {
 
 // ── initial-run outcome tests ──────────────────────────────
 
-/// Regression: a between-files shutdown makes `process_musicbrainz_data` return
+/// Regression: a between-files shutdown makes `process_discogs_data` return
 /// `Ok(false)`, indistinguishable from a real failure. The initial-run path used to promote that
 /// to `Err`, sending main into the 600s failure cooldown + `exit(1)` on a clean operator shutdown.
 /// `initial_run_outcome` must return `Ok(())` whenever a shutdown was requested, regardless of the
@@ -654,16 +654,16 @@ async fn test_lost_trigger_leaves_a_terminal_failed_status_not_waiting() {
 #[test]
 fn test_initial_run_outcome_shutdown_is_not_failure() {
     // Genuine failure, no shutdown → Err (main applies cooldown as intended).
-    assert!(initial_run_outcome(false, false, "MusicBrainz").is_err());
+    assert!(initial_run_outcome(false, false, "Discogs").is_err());
 
     // Shutdown with success == false (the between-files shutdown case) → Ok, NOT a failure.
-    assert!(initial_run_outcome(false, true, "MusicBrainz").is_ok());
+    assert!(initial_run_outcome(false, true, "Discogs").is_ok());
 
     // Shutdown with success == true → Ok.
-    assert!(initial_run_outcome(true, true, "MusicBrainz").is_ok());
+    assert!(initial_run_outcome(true, true, "Discogs").is_ok());
 
     // Clean success → Ok.
-    assert!(initial_run_outcome(true, false, "MusicBrainz").is_ok());
+    assert!(initial_run_outcome(true, false, "Discogs").is_ok());
 }
 
 /// The same helper governs the Discogs initial run: a shutdown there

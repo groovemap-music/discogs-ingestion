@@ -14,7 +14,7 @@ name = "discogs-ingestion"
 path = "src/main.rs"
 
 [lib]
-name = "extractor"
+name = "discogs_ingestion"
 path = "src/lib.rs"
 
 [features]
@@ -108,7 +108,7 @@ mockall = { version = "0.15", optional = true }
 serde-saphyr = "3.1.0"
 
 [dev-dependencies]
-extractor = { package = "discogs-ingestion", path = ".", features = ["test-support"] }
+discogs-ingestion = { path = ".", features = ["test-support"] }
 tempfile = "3.27"
 tokio = { version = "1.53", features = ["test-util"] }
 tower = "0.5"

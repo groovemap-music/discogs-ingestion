@@ -1,4 +1,4 @@
-//! Mechanical contract for downloader behavior shared with MusicBrainz ingestion.
+//! Mechanical contract for the downloader reliability behavior (see docs/downloader-reliability-contract.md).
 
 use super::*;
 use std::sync::Arc;

@@ -1,11 +1,11 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
-use extractor::config::ExtractorConfig;
-use extractor::discogs::local_manifest::LocalManifestSource;
-use extractor::extractor::{ExtractorState, MessageQueueFactory, process_discogs_data};
-use extractor::message_queue::MessagePublisher;
-use extractor::types::{DataMessage, DataType, ExtractionCompleteMessage, FileCompleteMessage, Message};
+use discogs_ingestion::config::ExtractorConfig;
+use discogs_ingestion::discogs::local_manifest::LocalManifestSource;
+use discogs_ingestion::extractor::{ExtractorState, MessageQueueFactory, process_discogs_data};
+use discogs_ingestion::message_queue::MessagePublisher;
+use discogs_ingestion::types::{DataMessage, DataType, ExtractionCompleteMessage, FileCompleteMessage, Message};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;

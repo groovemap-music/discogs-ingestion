@@ -1,16 +1,16 @@
 //! Discogs orchestration and publication-boundary integration tests.
 
-use extractor::config::ExtractorConfig;
-use extractor::discogs_downloader::MockDataSource;
-use extractor::extractor::DefaultMessageQueueFactory;
-use extractor::extractor::{
+use discogs_ingestion::config::ExtractorConfig;
+use discogs_ingestion::discogs_downloader::MockDataSource;
+use discogs_ingestion::extractor::DefaultMessageQueueFactory;
+use discogs_ingestion::extractor::{
     ExtractionStatus, ExtractorState, message_publisher, process_discogs_data, process_single_file, process_single_file_expecting,
 };
-use extractor::message_queue::MockMessagePublisher;
-use extractor::rules::{CompiledRulesConfig, RulesConfig};
-use extractor::state_marker::{PhaseStatus, ProcessingDecision, StateMarker};
-use extractor::types::S3FileInfo;
-use extractor::types::{DataMessage, DataType};
+use discogs_ingestion::message_queue::MockMessagePublisher;
+use discogs_ingestion::rules::{CompiledRulesConfig, RulesConfig};
+use discogs_ingestion::state_marker::{PhaseStatus, ProcessingDecision, StateMarker};
+use discogs_ingestion::types::S3FileInfo;
+use discogs_ingestion::types::{DataMessage, DataType};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use std::io::Write;
@@ -57,7 +57,7 @@ async fn test_process_single_file_mq_setup_called() {
     mock_mq.expect_publish_batch().returning(|_, _| Ok(()));
     mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
 
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     let result = process_single_file("discogs_20260101_artists.xml.gz", config, state, state_marker, marker_path, mq, None).await;
 
@@ -98,7 +98,7 @@ async fn test_process_single_file_amqp_failure_at_send_file_complete_leaves_mark
     mock_mq.expect_send_file_complete().times(1).returning(|_, _, _, _| Err(anyhow::anyhow!("AMQP connection dropped")));
     mock_mq.expect_close().times(..).returning(|| Ok(()));
 
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     let result = process_single_file(file_name, config, state, state_marker.clone(), marker_path, mq, None).await;
 
@@ -108,7 +108,7 @@ async fn test_process_single_file_amqp_failure_at_send_file_complete_leaves_mark
     let file_status = marker.processing_phase.progress_by_file.get(file_name);
     assert_ne!(
         file_status.map(|s| s.status),
-        Some(extractor::state_marker::PhaseStatus::Completed),
+        Some(discogs_ingestion::state_marker::PhaseStatus::Completed),
         "the file must NOT be marked Completed when send_file_complete failed — otherwise \
          pending_files() would skip it on the next run and the signal would never be retried"
     );
@@ -134,7 +134,7 @@ async fn test_process_single_file_close_failure_does_not_fail_the_run() {
     mock_mq.expect_send_file_complete().times(1).returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().times(1).returning(|| Err(anyhow::anyhow!("channel already closed")));
 
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     let result = process_single_file(file_name, config, state, state_marker.clone(), marker_path, mq, None).await;
 
@@ -142,7 +142,7 @@ async fn test_process_single_file_close_failure_does_not_fail_the_run() {
 
     let marker = state_marker.lock().await;
     let file_status = marker.processing_phase.progress_by_file.get(file_name);
-    assert_eq!(file_status.map(|s| s.status), Some(extractor::state_marker::PhaseStatus::Completed));
+    assert_eq!(file_status.map(|s| s.status), Some(discogs_ingestion::state_marker::PhaseStatus::Completed));
 }
 
 #[tokio::test]
@@ -167,7 +167,7 @@ async fn test_single_file_amqp_failure_clears_active_connection() {
     // close() must still be called exactly once on the failure path.
     mock_mq.expect_close().times(1).returning(|| Ok(()));
 
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     let result = process_single_file(file_name, config, state.clone(), state_marker, marker_path, mq, None).await;
     assert!(result.is_err(), "a send_file_complete failure must propagate as an error");
@@ -193,7 +193,7 @@ async fn test_single_file_parse_failure_clears_active_connection() {
     mock_mq.expect_send_file_complete().times(0).returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().times(1).returning(|| Ok(()));
 
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     let result = process_single_file("discogs_20260101_artists.xml.gz", config, state.clone(), state_marker, marker_path, mq, None).await;
     assert!(result.is_err(), "a missing dump file must fail the pipeline");
@@ -230,14 +230,18 @@ async fn test_truncated_dump_never_reaches_file_complete() {
     mock_mq.expect_send_file_complete().times(0).returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().times(..).returning(|| Ok(()));
 
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     let result = process_single_file(file_name, config, state.clone(), state_marker.clone(), marker_path, mq, None).await;
     assert!(result.is_err(), "a truncated dump must fail the file, not complete it");
 
     let marker = state_marker.lock().await;
     let file_status = marker.processing_phase.progress_by_file.get(file_name);
-    assert_ne!(file_status.map(|s| s.status), Some(extractor::state_marker::PhaseStatus::Completed), "a truncated dump must not be marked Completed");
+    assert_ne!(
+        file_status.map(|s| s.status),
+        Some(discogs_ingestion::state_marker::PhaseStatus::Completed),
+        "a truncated dump must not be marked Completed"
+    );
     assert!(!state.read().await.completed_files.contains(file_name), "a truncated dump must not be recorded as completed");
 }
 
@@ -248,7 +252,7 @@ async fn test_message_publisher_increments_error_count_on_failure() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_publish_batch().times(1).returning(|_, _| Err(anyhow::anyhow!("AMQP connection lost")));
 
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
     let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<DataMessage>>(10);
 
     sender.send(vec![]).await.unwrap();
@@ -268,7 +272,7 @@ async fn test_message_publisher_success_path() {
     let mut mock_mq = MockMessagePublisher::new();
     mock_mq.expect_publish_batch().times(3).returning(|_, _| Ok(()));
 
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
     let (sender, receiver) = tokio::sync::mpsc::channel::<Vec<DataMessage>>(10);
 
     for _ in 0..3 {
@@ -292,13 +296,13 @@ async fn test_process_discogs_data_empty_files() {
 
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
-    mock_dl.expect_list_s3_files().times(1).returning(|| Ok(vec![]));
+    mock_dl.expect_list_dump_files().times(1).returning(|| Ok(vec![]));
     mock_dl.expect_get_latest_monthly_files().times(1).returning(|_| Ok(vec![]));
 
     let mock_mq = MockMessagePublisher::new();
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
 
-    let result = extractor::extractor::process_discogs_data(
+    let result = discogs_ingestion::extractor::process_discogs_data(
         config,
         state.clone(),
         shutdown,
@@ -339,7 +343,7 @@ async fn test_process_discogs_data_skip_when_already_complete() {
 
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
-    mock_dl.expect_list_s3_files().returning(|| {
+    mock_dl.expect_list_dump_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
             S3FileInfo { name: "data/discogs_20260101_labels.xml.gz".to_string(), size: 1000 },
@@ -360,9 +364,17 @@ async fn test_process_discogs_data_skip_when_already_complete() {
     let mock_mq = MockMessagePublisher::new();
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
 
-    let result =
-        extractor::extractor::process_discogs_data(config, state, shutdown, Arc::new(AtomicBool::new(false)), false, &mut mock_dl, factory, None)
-            .await;
+    let result = discogs_ingestion::extractor::process_discogs_data(
+        config,
+        state,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+        false,
+        &mut mock_dl,
+        factory,
+        None,
+    )
+    .await;
 
     assert!(result.is_ok());
     assert!(result.unwrap());
@@ -384,7 +396,7 @@ async fn test_process_discogs_data_force_reprocess_bypasses_skip() {
 
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
-    mock_dl.expect_list_s3_files().returning(|| {
+    mock_dl.expect_list_dump_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
             S3FileInfo { name: "data/discogs_20260101_labels.xml.gz".to_string(), size: 1000 },
@@ -421,9 +433,17 @@ async fn test_process_discogs_data_force_reprocess_bypasses_skip() {
 
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
 
-    let result =
-        extractor::extractor::process_discogs_data(config, state, shutdown, Arc::new(AtomicBool::new(false)), true, &mut mock_dl, factory, None)
-            .await;
+    let result = discogs_ingestion::extractor::process_discogs_data(
+        config,
+        state,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+        true,
+        &mut mock_dl,
+        factory,
+        None,
+    )
+    .await;
 
     // Result may be Ok or Err — key assertion is download_discogs_data was called (verified by mock times(1))
     let _ = result;
@@ -431,11 +451,12 @@ async fn test_process_discogs_data_force_reprocess_bypasses_skip() {
 
 #[tokio::test]
 async fn test_default_mq_factory_create_fails_without_broker() {
-    use extractor::extractor::MessageQueueFactory;
+    use discogs_ingestion::extractor::MessageQueueFactory;
 
     let factory = DefaultMessageQueueFactory::default();
     // Invalid port so connection fails fast
-    let result: anyhow::Result<Arc<dyn extractor::message_queue::MessagePublisher>> = factory.create("amqp://localhost:59999", "groovemap").await;
+    let result: anyhow::Result<Arc<dyn discogs_ingestion::message_queue::MessagePublisher>> =
+        factory.create("amqp://localhost:59999", "groovemap").await;
     assert!(result.is_err());
 }
 
@@ -448,7 +469,7 @@ async fn test_process_discogs_data_take_state_marker_none() {
 
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
-    mock_dl.expect_list_s3_files().returning(|| {
+    mock_dl.expect_list_dump_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
             S3FileInfo { name: "data/discogs_20260101_labels.xml.gz".to_string(), size: 1000 },
@@ -473,9 +494,17 @@ async fn test_process_discogs_data_take_state_marker_none() {
     let mock_mq = MockMessagePublisher::new();
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
 
-    let result =
-        extractor::extractor::process_discogs_data(config, state, shutdown, Arc::new(AtomicBool::new(false)), true, &mut mock_dl, factory, None)
-            .await;
+    let result = discogs_ingestion::extractor::process_discogs_data(
+        config,
+        state,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+        true,
+        &mut mock_dl,
+        factory,
+        None,
+    )
+    .await;
 
     assert!(result.is_err());
     let err_msg = format!("{}", result.err().unwrap());
@@ -491,7 +520,7 @@ async fn test_process_discogs_data_no_data_files() {
 
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
-    mock_dl.expect_list_s3_files().returning(|| {
+    mock_dl.expect_list_dump_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
             S3FileInfo { name: "data/discogs_20260101_labels.xml.gz".to_string(), size: 1000 },
@@ -516,9 +545,17 @@ async fn test_process_discogs_data_no_data_files() {
     let mock_mq = MockMessagePublisher::new();
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
 
-    let result =
-        extractor::extractor::process_discogs_data(config, state, shutdown, Arc::new(AtomicBool::new(false)), true, &mut mock_dl, factory, None)
-            .await;
+    let result = discogs_ingestion::extractor::process_discogs_data(
+        config,
+        state,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+        true,
+        &mut mock_dl,
+        factory,
+        None,
+    )
+    .await;
 
     // Should return Ok(true) — "No data files to process"
     assert!(result.is_ok());
@@ -540,7 +577,7 @@ async fn test_process_discogs_data_all_files_already_processed() {
 
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
-    mock_dl.expect_list_s3_files().returning(|| {
+    mock_dl.expect_list_dump_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
             S3FileInfo { name: "data/discogs_20260101_labels.xml.gz".to_string(), size: 1000 },
@@ -568,7 +605,7 @@ async fn test_process_discogs_data_all_files_already_processed() {
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
 
     let marker_path = StateMarker::file_path(temp_dir.path(), "20260101");
-    let result = extractor::extractor::process_discogs_data(
+    let result = discogs_ingestion::extractor::process_discogs_data(
         config,
         state.clone(),
         shutdown,
@@ -603,7 +640,7 @@ async fn test_process_discogs_data_mq_factory_create_fails_on_all_processed() {
 
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
-    mock_dl.expect_list_s3_files().returning(|| {
+    mock_dl.expect_list_dump_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
             S3FileInfo { name: "data/discogs_20260101_labels.xml.gz".to_string(), size: 1000 },
@@ -625,17 +662,17 @@ async fn test_process_discogs_data_mq_factory_create_fails_on_all_processed() {
     mock_dl.expect_take_state_marker().times(1).returning(move || Some(marker.clone()));
 
     // Factory that fails to create MQ connection — exercises the error path
-    use extractor::extractor::MessageQueueFactory;
+    use discogs_ingestion::extractor::MessageQueueFactory;
     struct FailingMqFactory;
     #[async_trait::async_trait]
     impl MessageQueueFactory for FailingMqFactory {
-        async fn create(&self, _url: &str, _exchange_prefix: &str) -> anyhow::Result<Arc<dyn extractor::message_queue::MessagePublisher>> {
+        async fn create(&self, _url: &str, _exchange_prefix: &str) -> anyhow::Result<Arc<dyn discogs_ingestion::message_queue::MessagePublisher>> {
             Err(anyhow::anyhow!("AMQP connection refused"))
         }
     }
     let factory = Arc::new(FailingMqFactory);
 
-    let result = extractor::extractor::process_discogs_data(
+    let result = discogs_ingestion::extractor::process_discogs_data(
         config,
         state.clone(),
         shutdown,
@@ -662,7 +699,7 @@ async fn test_process_discogs_data_mq_factory_create_fails_on_all_processed() {
 fn mock_dl_returning_marker(marker: StateMarker) -> MockDataSource {
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
-    mock_dl.expect_list_s3_files().returning(|| {
+    mock_dl.expect_list_dump_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
             S3FileInfo { name: "data/discogs_20260101_labels.xml.gz".to_string(), size: 1000 },
@@ -708,14 +745,14 @@ async fn test_process_discogs_data_resumed_completion_amqp_failure_stays_retryab
     // Phase 1: AMQP broadcast fails (RabbitMQ restarting).
     struct FailingMqFactory;
     #[async_trait::async_trait]
-    impl extractor::extractor::MessageQueueFactory for FailingMqFactory {
-        async fn create(&self, _url: &str, _prefix: &str) -> anyhow::Result<Arc<dyn extractor::message_queue::MessagePublisher>> {
+    impl discogs_ingestion::extractor::MessageQueueFactory for FailingMqFactory {
+        async fn create(&self, _url: &str, _prefix: &str) -> anyhow::Result<Arc<dyn discogs_ingestion::message_queue::MessagePublisher>> {
             Err(anyhow::anyhow!("AMQP connection refused"))
         }
     }
     let mut mock_dl = mock_dl_returning_marker(marker.clone());
     let state = Arc::new(RwLock::new(ExtractorState::default()));
-    let result = extractor::extractor::process_discogs_data(
+    let result = discogs_ingestion::extractor::process_discogs_data(
         config.clone(),
         state,
         shutdown.clone(),
@@ -744,7 +781,7 @@ async fn test_process_discogs_data_resumed_completion_amqp_failure_stays_retryab
 
     let mut mock_dl2 = mock_dl_returning_marker(persisted);
     let state2 = Arc::new(RwLock::new(ExtractorState::default()));
-    let result2 = extractor::extractor::process_discogs_data(
+    let result2 = discogs_ingestion::extractor::process_discogs_data(
         config.clone(),
         state2,
         shutdown,
@@ -788,7 +825,7 @@ async fn test_process_discogs_data_resumed_record_counts_from_persisted_progress
 
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
-    mock_dl.expect_list_s3_files().returning(|| {
+    mock_dl.expect_list_dump_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
             S3FileInfo { name: "data/discogs_20260101_labels.xml.gz".to_string(), size: 1000 },
@@ -818,7 +855,7 @@ async fn test_process_discogs_data_resumed_record_counts_from_persisted_progress
     mock_mq.expect_close().returning(|| Ok(()));
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
 
-    let result = extractor::extractor::process_discogs_data(
+    let result = discogs_ingestion::extractor::process_discogs_data(
         config,
         state.clone(),
         shutdown,
@@ -865,7 +902,7 @@ async fn test_process_discogs_data_all_processed_extraction_complete_send_fails(
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
-        .expect_list_s3_files()
+        .expect_list_dump_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
     mock_dl
         .expect_get_latest_monthly_files()
@@ -957,7 +994,7 @@ async fn test_process_single_file_with_rules_no_violations() {
     mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     let rules = compile_test_rules(
         r#"
@@ -1008,7 +1045,7 @@ async fn test_process_single_file_with_rules_and_violations() {
     mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     let rules = compile_test_rules(
         r#"
@@ -1060,7 +1097,7 @@ async fn test_process_single_file_without_rules() {
     mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
     mock_mq.expect_close().returning(|| Ok(()));
 
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     let result = process_single_file(filename, config, state.clone(), state_marker, marker_path, mq, None).await;
 
@@ -1084,14 +1121,14 @@ async fn test_process_discogs_data_reprocess_decision() {
 
     // Create a state marker with a failed download phase — triggers Reprocess
     let mut marker = StateMarker::new("20260101".to_string());
-    marker.download_phase.status = extractor::state_marker::PhaseStatus::Failed;
+    marker.download_phase.status = discogs_ingestion::state_marker::PhaseStatus::Failed;
     let marker_path = StateMarker::file_path(temp_dir.path(), "20260101");
     marker.save(&marker_path).await.unwrap();
 
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
-        .expect_list_s3_files()
+        .expect_list_dump_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
     mock_dl
         .expect_get_latest_monthly_files()
@@ -1140,7 +1177,7 @@ async fn test_process_discogs_data_end_to_end_success() {
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
-        .expect_list_s3_files()
+        .expect_list_dump_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
     mock_dl
         .expect_get_latest_monthly_files()
@@ -1198,7 +1235,7 @@ async fn test_process_discogs_data_shutdown_before_files_does_not_finalize() {
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
-        .expect_list_s3_files()
+        .expect_list_dump_files()
         .times(0)
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
     mock_dl
@@ -1253,7 +1290,7 @@ async fn test_process_discogs_data_end_to_end_with_rules() {
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
-        .expect_list_s3_files()
+        .expect_list_dump_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
     mock_dl
         .expect_get_latest_monthly_files()
@@ -1317,7 +1354,7 @@ async fn test_process_discogs_data_extraction_complete_failure() {
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
-        .expect_list_s3_files()
+        .expect_list_dump_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
     mock_dl
         .expect_get_latest_monthly_files()
@@ -1370,7 +1407,7 @@ async fn test_process_discogs_data_mq_factory_create_fails_at_extraction_complet
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
-        .expect_list_s3_files()
+        .expect_list_dump_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
     mock_dl
         .expect_get_latest_monthly_files()
@@ -1384,12 +1421,12 @@ async fn test_process_discogs_data_mq_factory_create_fails_at_extraction_complet
     let call_count = Arc::new(AtomicUsize::new(0));
 
     struct CountingMqFactory {
-        publisher: Arc<dyn extractor::message_queue::MessagePublisher>,
+        publisher: Arc<dyn discogs_ingestion::message_queue::MessagePublisher>,
         call_count: Arc<AtomicUsize>,
     }
     #[async_trait::async_trait]
-    impl extractor::extractor::MessageQueueFactory for CountingMqFactory {
-        async fn create(&self, _url: &str, _exchange_prefix: &str) -> anyhow::Result<Arc<dyn extractor::message_queue::MessagePublisher>> {
+    impl discogs_ingestion::extractor::MessageQueueFactory for CountingMqFactory {
+        async fn create(&self, _url: &str, _exchange_prefix: &str) -> anyhow::Result<Arc<dyn discogs_ingestion::message_queue::MessagePublisher>> {
             let count = self.call_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if count == 0 {
                 Ok(self.publisher.clone())
@@ -1443,7 +1480,7 @@ async fn test_process_discogs_data_multiple_files() {
 
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
-    mock_dl.expect_list_s3_files().returning(|| {
+    mock_dl.expect_list_dump_files().returning(|| {
         Ok(vec![
             S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 },
             S3FileInfo { name: "data/discogs_20260101_labels.xml.gz".to_string(), size: 1000 },
@@ -1497,7 +1534,7 @@ async fn test_process_discogs_data_version_extraction_failure() {
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
-        .expect_list_s3_files()
+        .expect_list_dump_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/invalidfilename".to_string(), size: 1000 }]));
     mock_dl
         .expect_get_latest_monthly_files()
@@ -1512,11 +1549,11 @@ async fn test_process_discogs_data_version_extraction_failure() {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// process_discogs_data — list_s3_files failure
+// process_discogs_data — list_dump_files failure
 // ──────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn test_process_discogs_data_list_s3_files_failure() {
+async fn test_process_discogs_data_list_dump_files_failure() {
     let temp_dir = TempDir::new().unwrap();
     let config = Arc::new(test_config(temp_dir.path()));
     let state = Arc::new(RwLock::new(ExtractorState::default()));
@@ -1524,7 +1561,7 @@ async fn test_process_discogs_data_list_s3_files_failure() {
 
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
-    mock_dl.expect_list_s3_files().returning(|| Err(anyhow::anyhow!("HTTP timeout")));
+    mock_dl.expect_list_dump_files().returning(|| Err(anyhow::anyhow!("HTTP timeout")));
 
     let mock_mq = MockMessagePublisher::new();
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
@@ -1548,7 +1585,7 @@ async fn test_process_discogs_data_download_failure() {
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
     mock_dl
-        .expect_list_s3_files()
+        .expect_list_dump_files()
         .returning(|| Ok(vec![S3FileInfo { name: "data/discogs_20260101_artists.xml.gz".to_string(), size: 1000 }]));
     mock_dl
         .expect_get_latest_monthly_files()
@@ -1602,7 +1639,7 @@ async fn test_malformed_record_fails_the_file_under_the_default_limit() {
 
     let mut mock_mq = malformed_mock_mq();
     mock_mq.expect_send_file_complete().times(0).returning(|_, _, _, _| Ok(()));
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     let result = process_single_file(MALFORMED_ARTISTS_FILE, config, state.clone(), state_marker.clone(), marker_path.clone(), mq, None).await;
 
@@ -1652,7 +1689,7 @@ async fn test_malformed_records_within_a_raised_limit_are_reported_in_file_compl
         })
         .times(1)
         .returning(|_, _, _, _| Ok(()));
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     process_single_file(MALFORMED_ARTISTS_FILE, config, state.clone(), state_marker.clone(), marker_path, mq, None)
         .await
@@ -1682,7 +1719,7 @@ async fn test_clean_file_reports_zero_skipped_lines() {
         .withf(|_, _, total, skipped| *total == 1 && *skipped == 0)
         .times(1)
         .returning(|_, _, _, _| Ok(()));
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     process_single_file(MALFORMED_ARTISTS_FILE, config, state, state_marker, marker_path, mq, None).await.unwrap();
 }
@@ -1703,7 +1740,7 @@ async fn run_discogs(
     let mut mock_dl = MockDataSource::new();
     mock_dl.expect_declared_record_count().returning(|_| None);
     let listed_clone = listed.clone();
-    mock_dl.expect_list_s3_files().returning(move || Ok(listed_clone.clone()));
+    mock_dl.expect_list_dump_files().returning(move || Ok(listed_clone.clone()));
     mock_dl.expect_get_latest_monthly_files().returning(move |_| Ok(listed.clone()));
     mock_dl.expect_set_state_marker().returning(|_, _| ());
     mock_dl.expect_download_discogs_data().returning(move || Ok(names.clone()));
@@ -1837,7 +1874,7 @@ async fn run_with_declared(declared: Option<u64>, rules: Option<Arc<CompiledRule
         Ok(())
     });
     mock_mq.expect_close().returning(|| Ok(()));
-    let mq: Arc<dyn extractor::message_queue::MessagePublisher> = Arc::new(mock_mq);
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
 
     let result = process_single_file_expecting(TWO_ARTISTS_FILE, config, state, state_marker.clone(), marker_path.clone(), mq, rules, declared).await;
     let saved = StateMarker::load(&marker_path).await.unwrap().expect("marker saved");

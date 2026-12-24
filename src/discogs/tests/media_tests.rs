@@ -2,7 +2,7 @@
 //!
 //! The conformance suite in `fixtures/media/` is vendored verbatim from the design
 //! repository's `taxonomy/media/v1/fixtures/`. Those input/expected pairs are the contract
-//! between this producer, the MusicBrainz producer, and the shared Python mapper: all three
+//! between this producer, the other producers, and the shared Python mapper: all of them
 //! must reproduce the design repository's reference mapper exactly. Never edit a fixture to
 //! make this code pass — re-vendor the suite when the vocabulary changes.
 
@@ -17,9 +17,9 @@ use crate::discogs::message_normalizer;
 use crate::types::{DataMessage, DataType};
 
 /// The vendored conformance suite: 19 pairs at the pinned design commit, of which the 12
-/// `discogs-*` ones exercise this producer. The seven `musicbrainz-*` pairs are carried
+/// `discogs-*` ones exercise this producer. The seven non-Discogs pairs are carried
 /// unchanged so the vendored suite matches the pinned upstream set file for file; the
-/// MusicBrainz producer owns their mapper.
+/// producer that owns them maintains their mapper.
 const FIXTURE_TOTAL: usize = 19;
 const DISCOGS_FIXTURE_TOTAL: usize = 12;
 
