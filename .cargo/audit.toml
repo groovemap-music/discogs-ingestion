@@ -1,0 +1,20 @@
+# cargo-audit policy. `just audit` fails on every warning: yanked crates, and unmaintained,
+# unsound or notice advisories. An advisory may be ignored only below, one per line, each with
+# an expiry date and a reason. scripts/check_audit_policy.py (run by `just check`) fails once a
+# date passes, and rejects an ignore that has no dated entry. Re-evaluate, then renew or remove.
+
+[advisories]
+informational_warnings = ["unmaintained", "unsound", "notice"]
+ignore = [
+  "RUSTSEC-2026-0543",
+]
+
+[output]
+deny = ["warnings"]
+format = "terminal"
+quiet = false
+show_tree = false
+
+# ignore: RUSTSEC-2026-0543 expires 2027-03-24 chrono is unmaintained (all versions, no patch). It is
+# the timestamp type in the published message schema; replacing it with jiff/time changes the wire
+# format and is a separate, contract-tested migration.

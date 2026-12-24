@@ -9,7 +9,7 @@ use serde_json::json;
 // ── Helper ───────────────────────────────────────────────────────────
 
 fn compile_yaml(yaml: &str) -> CompiledRulesConfig {
-    let config: RulesConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(yaml).unwrap();
     CompiledRulesConfig::compile(config).unwrap()
 }
 
@@ -100,7 +100,7 @@ rules:
         pattern: "[invalid("
       severity: error
 "#;
-    let config: RulesConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(yaml).unwrap();
     let result = CompiledRulesConfig::compile(config);
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
@@ -117,7 +117,7 @@ rules:
       condition: {type: required}
       severity: error
 "#;
-    let config: RulesConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(yaml).unwrap();
     let result = CompiledRulesConfig::compile(config);
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
@@ -625,10 +625,10 @@ rules:
       severity: error
 "#
         );
-        let result = serde_yaml_ng::from_str::<RulesConfig>(&yaml).map(|_| ()).is_ok();
+        let result = serde_saphyr::from_str::<RulesConfig>(&yaml).map(|_| ()).is_ok();
         assert!(result, "Failed to parse config for data type: {data_type}");
 
-        let config: RulesConfig = serde_yaml_ng::from_str(&yaml).unwrap();
+        let config: RulesConfig = serde_saphyr::from_str(&yaml).unwrap();
         let compiled = CompiledRulesConfig::compile(config);
         assert!(compiled.is_ok(), "Failed to compile config for data type: {data_type}");
     }
@@ -1119,7 +1119,7 @@ fn real_rules() -> CompiledRulesConfig {
 fn rule_enum_values(rule_name: &str) -> std::collections::BTreeSet<String> {
     let rules_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("extraction-rules.yaml");
     let rules_yaml = std::fs::read_to_string(&rules_path).unwrap_or_else(|e| panic!("failed to read {rules_path:?}: {e}"));
-    let config: RulesConfig = serde_yaml_ng::from_str(&rules_yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(&rules_yaml).unwrap();
     let releases_rules = config.rules.get("releases").expect("extraction-rules.yaml must define releases rules");
     let rule = releases_rules
         .iter()
@@ -1317,7 +1317,7 @@ filters:
       remove_matching: "[invalid("
       reason: "bad regex"
 "#;
-    let config: RulesConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(yaml).unwrap();
     let result = CompiledRulesConfig::compile(config);
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
@@ -1333,7 +1333,7 @@ skip_records:
       contains: "DO NOT USE"
       reason: "test"
 "#;
-    let config: RulesConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(yaml).unwrap();
     let result = CompiledRulesConfig::compile(config);
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
@@ -1343,7 +1343,7 @@ skip_records:
 // ── Task 2: Skip Record Evaluation Logic ────────────────────────────
 
 fn compile_skip_yaml(yaml: &str) -> CompiledRulesConfig {
-    let config: RulesConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(yaml).unwrap();
     CompiledRulesConfig::compile(config).unwrap()
 }
 
@@ -1434,7 +1434,7 @@ skip_records:
 // ── Task 3: Filter Evaluation Logic ─────────────────────────────────
 
 fn compile_filter_yaml(yaml: &str) -> CompiledRulesConfig {
-    let config: RulesConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(yaml).unwrap();
     CompiledRulesConfig::compile(config).unwrap()
 }
 
@@ -1700,7 +1700,7 @@ filters:
       reason: "Bad type"
 rules: {}
 "#;
-    let config: RulesConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(yaml).unwrap();
     let result = CompiledRulesConfig::compile(config);
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
@@ -1718,7 +1718,7 @@ filters:
       reason: "No bounds"
 rules: {}
 "#;
-    let config: RulesConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(yaml).unwrap();
     let result = CompiledRulesConfig::compile(config);
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
@@ -2224,7 +2224,7 @@ filters:
       remove_matching: "^\\d+$"
       reason: "test"
 "#;
-    let config: RulesConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(yaml).unwrap();
     let result = CompiledRulesConfig::compile(config);
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
