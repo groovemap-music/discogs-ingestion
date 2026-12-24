@@ -38,6 +38,7 @@ fn test_config(root: &std::path::Path) -> ExtractorConfig {
         data_quality_rules: None,
         discogs_exchange_prefix: "groovemap-discogs".to_string(),
         max_malformed_records: 0,
+        keep_versions: 2,
     }
 }
 
