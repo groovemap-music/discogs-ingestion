@@ -14,7 +14,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 /// GrooveMap catalog ingestion for Discogs.
 #[derive(Parser, Debug)]
-#[clap(author, version, about, long_about = None)]
+#[clap(author, version, about, long_about = None, after_help = extractor::config::env_help())]
 struct Args {
     /// Force reprocess all files
     #[clap(short, long, env = "FORCE_REPROCESS", value_parser = clap::builder::BoolishValueParser::new(), default_value_t = false)]
@@ -117,7 +117,9 @@ async fn main() -> Result<()> {
     let trigger = Arc::new(Mutex::new(None::<bool>));
 
     // Start health server
-    let health_server = HealthServer::new(config.health_port, state.clone(), trigger.clone());
+    let health_server = HealthServer::new(config.health_port, state.clone(), trigger.clone())
+        .with_bind(config.health_bind)
+        .with_trigger_token(config.trigger_token.clone());
     let health_handle = tokio::spawn(async move {
         if let Err(e) = health_server.run().await {
             error!("❌ Health server error: {}", e);

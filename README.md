@@ -84,6 +84,8 @@ Numeric values for `PERIODIC_CHECK_DAYS`, `MAX_WORKERS`, `BATCH_SIZE`, `QUEUE_SI
 | `DISCOGS_EXCHANGE_PREFIX` | `groovemap-discogs` | Prefix of the RabbitMQ exchanges. |
 | `PERIODIC_CHECK_DAYS` | `15` | Days between checks for a new dump. A failed check is retried sooner: after 5 minutes, then with the wait doubling up to 6 hours, until a check succeeds. |
 | `HEALTH_PORT` | `8000` | Port of the HTTP endpoints below. |
+| `HEALTH_BIND` | `127.0.0.1` (`0.0.0.0` in the image) | Address the control server listens on. Publish the image's port on loopback (`-p 127.0.0.1:8000:8000`) or behind a trusted proxy. |
+| `TRIGGER_TOKEN` / `TRIGGER_TOKEN_FILE` | unset | Bearer token `POST /trigger` requires. Unset, `/trigger` answers 503 and starts nothing. |
 | `MAX_WORKERS` | CPU count | Worker count. |
 | `BATCH_SIZE` | `100` | Records per published batch. |
 | `QUEUE_SIZE` | `5000` | Internal queue size. |
@@ -102,14 +104,21 @@ Telemetry variables are listed under [Telemetry](#telemetry).
 
 ## HTTP endpoints
 
-The service listens on `HEALTH_PORT` (the image exposes `8000` and runs a `/health` check).
+The service listens on `HEALTH_BIND` (default loopback; `0.0.0.0` in the image) and `HEALTH_PORT` (the image exposes `8000` and runs a `/health` check). It answers no cross-origin (CORS) requests.
+
+`POST /trigger` can republish the whole dump (`{"force_reprocess": true}`), so it needs `Authorization: Bearer <TRIGGER_TOKEN>` (`401` without it) and answers `503` while no token is set. The read endpoints need no token. Set the token with `TRIGGER_TOKEN`, or point `TRIGGER_TOKEN_FILE` at a secret file, and publish the port on loopback:
+
+```bash
+docker run --rm -p 127.0.0.1:8000:8000 -e TRIGGER_TOKEN=change-me ...
+curl -X POST -H "Authorization: Bearer $TRIGGER_TOKEN" -H 'content-type: application/json' -d '{"force_reprocess": true}' http://127.0.0.1:8000/trigger
+```
 
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /health` | Service name, extraction status, per-entity progress and malformed records, and time since each entity last finished. Answers `200` with `"status": "healthy"`, or `503` with `"status": "unhealthy"` while `extraction_status` is `failed` (until a retry or a `/trigger` run starts). |
 | `GET /metrics` | JSON progress counters, malformed-record counters, and publish error count. |
 | `GET /ready` | `200` once a run has started or finished, otherwise `503`. |
-| `POST /trigger` | Start a run now. Optional JSON body `{"force_reprocess": true}`. Returns `202`, or `409` if a run is active. |
+| `POST /trigger` | Start a run now. Optional JSON body `{"force_reprocess": true}`. Needs the bearer token. Returns `202`, `401` (missing or wrong token), `503` (no token configured), or `409` if a run is active. |
 
 ## Development
 
