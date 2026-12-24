@@ -434,3 +434,91 @@ async fn test_health_handler_non_failed_statuses_are_healthy() {
         assert_eq!(json.0["status"], "healthy", "{extraction_status:?} must be healthy");
     }
 }
+
+// ── access control ──────────────────────────────────────────────────
+
+use tower::ServiceExt;
+
+fn server_with_token(token: Option<&str>) -> (HealthServer, Arc<Mutex<Option<bool>>>) {
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let trigger = Arc::new(Mutex::new(None::<bool>));
+    (HealthServer::new(0, state, trigger.clone()).with_trigger_token(token.map(str::to_string)), trigger)
+}
+
+fn trigger_request(auth: Option<&str>) -> axum::http::Request<axum::body::Body> {
+    let mut b = axum::http::Request::builder().method("POST").uri("/trigger").header("content-type", "application/json");
+    if let Some(a) = auth {
+        b = b.header("authorization", a);
+    }
+    b.body(axum::body::Body::from(r#"{"force_reprocess": true}"#)).unwrap()
+}
+
+#[test]
+fn test_listens_on_loopback_by_default() {
+    let (server, _) = server_with_token(None);
+    assert!(server.bind.is_loopback());
+}
+
+#[tokio::test]
+async fn test_trigger_without_token_configured_is_disabled() {
+    let (server, trigger) = server_with_token(None);
+    let resp = server.router().oneshot(trigger_request(Some("Bearer anything"))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(*trigger.lock().await, None);
+}
+
+#[tokio::test]
+async fn test_trigger_with_empty_token_is_disabled() {
+    let (server, trigger) = server_with_token(Some(""));
+    let resp = server.router().oneshot(trigger_request(Some("Bearer "))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(*trigger.lock().await, None);
+}
+
+#[tokio::test]
+async fn test_trigger_rejects_missing_and_wrong_credentials() {
+    let (server, trigger) = server_with_token(Some("s3cret"));
+    for auth in [None, Some("Bearer wrong"), Some("Bearer s3cre"), Some("Bearer s3cret2"), Some("s3cret"), Some("Basic s3cret")] {
+        let resp = server.router().oneshot(trigger_request(auth)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "auth={auth:?}");
+    }
+    assert_eq!(*trigger.lock().await, None, "a rejected request must not request a run");
+}
+
+#[tokio::test]
+async fn test_trigger_accepts_the_token() {
+    let (server, trigger) = server_with_token(Some("s3cret"));
+    let resp = server.router().oneshot(trigger_request(Some("Bearer s3cret"))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(*trigger.lock().await, Some(true));
+}
+
+#[tokio::test]
+async fn test_read_endpoints_need_no_token() {
+    let (server, _) = server_with_token(Some("s3cret"));
+    let req = axum::http::Request::builder().uri("/health").body(axum::body::Body::empty()).unwrap();
+    assert_eq!(server.router().oneshot(req).await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_no_cors_headers_on_preflight_or_responses() {
+    let (server, _) = server_with_token(Some("s3cret"));
+    let preflight = axum::http::Request::builder()
+        .method("OPTIONS")
+        .uri("/trigger")
+        .header("origin", "http://evil.example")
+        .header("access-control-request-method", "POST")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = server.router().oneshot(preflight).await.unwrap();
+    assert!(resp.headers().get("access-control-allow-origin").is_none());
+    assert_ne!(resp.status(), StatusCode::OK);
+
+    let req = axum::http::Request::builder()
+        .uri("/health")
+        .header("origin", "http://evil.example")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = server.router().oneshot(req).await.unwrap();
+    assert!(resp.headers().get("access-control-allow-origin").is_none());
+}

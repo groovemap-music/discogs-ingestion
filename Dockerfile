@@ -124,6 +124,9 @@ USER ${UID}:${GID}
 
 # Set environment variables
 ENV LOG_LEVEL=INFO
+# Listen on every interface inside the container so a published port reaches it. Publish it on
+# loopback (-p 127.0.0.1:8000:8000) unless a trusted proxy fronts it.
+ENV HEALTH_BIND=0.0.0.0
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=3s --start-period=60s --retries=3 \

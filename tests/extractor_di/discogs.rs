@@ -28,6 +28,8 @@ fn test_config(root: &std::path::Path) -> ExtractorConfig {
         discogs_root: root.to_path_buf(),
         periodic_check_days: 1,
         health_port: 0,
+        health_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        trigger_token: None,
         max_workers: 2,
         batch_size: 100,
         queue_size: 100,

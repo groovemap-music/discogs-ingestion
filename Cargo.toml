@@ -72,7 +72,7 @@ clap = { version = "4.6", features = ["derive", "env"] }
 
 # Health monitoring
 axum = "0.8"
-tower-http = { version = "0.7", features = ["cors", "trace"] }
+tower-http = { version = "0.7", features = ["trace"] }
 
 # OpenTelemetry metrics and traces (OTLP/HTTP-protobuf push to the collector)
 opentelemetry = { version = "0.33", default-features = false, features = ["metrics", "trace"] }
@@ -111,6 +111,7 @@ mockall = { version = "0.15", optional = true }
 extractor = { package = "discogs-ingestion", path = ".", features = ["test-support"] }
 tempfile = "3.27"
 tokio = { version = "1.53", features = ["test-util"] }
+tower = "0.5"
 mockito = "1.7"
 proptest = "1.12"
 criterion = "0.8"

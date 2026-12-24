@@ -1,8 +1,24 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use crate::generated::catalog_contract::DEFAULT_EXCHANGE_PREFIX;
+
+/// The control-server variables, listed in `--help` (the README configuration table has the rest).
+pub const CONTROL_SETTINGS: &[(&str, &str, &str)] = &[
+    ("HEALTH_PORT", "8000", "Port of the HTTP control server."),
+    ("HEALTH_BIND", "127.0.0.1", "Address the control server listens on (the image sets 0.0.0.0)."),
+    ("TRIGGER_TOKEN", "unset", "Bearer token POST /trigger requires; TRIGGER_TOKEN_FILE reads it from a file. Unset disables /trigger."),
+];
+
+pub fn env_help() -> String {
+    let mut out = String::from("Control server environment variables:\n");
+    for (name, default, help) in CONTROL_SETTINGS {
+        out.push_str(&format!("  {}  (default: {})\n      {}\n", name, default, help));
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractorConfig {
@@ -10,6 +26,13 @@ pub struct ExtractorConfig {
     pub discogs_root: PathBuf,
     pub periodic_check_days: u64,
     pub health_port: u16,
+    /// The address the control server listens on (`HEALTH_BIND`, default loopback). The image
+    /// sets `0.0.0.0` so a published port reaches it; publish that port on loopback or behind a
+    /// trusted proxy.
+    pub health_bind: IpAddr,
+    /// The bearer token `POST /trigger` requires (`TRIGGER_TOKEN` or `TRIGGER_TOKEN_FILE`).
+    /// Unset, `/trigger` is disabled.
+    pub trigger_token: Option<String>,
     pub max_workers: usize,
     pub batch_size: usize,
     pub queue_size: usize,
@@ -33,6 +56,8 @@ impl Default for ExtractorConfig {
             discogs_root: PathBuf::from("/discogs-data"),
             periodic_check_days: 15,
             health_port: 8000,
+            health_bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            trigger_token: None,
             max_workers: num_cpus::get(),
             batch_size: 100,
             queue_size: 5000,
@@ -94,6 +119,12 @@ impl ExtractorConfig {
         let max_malformed_records = std::env::var("DISCOGS_MAX_MALFORMED_RECORDS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
 
         let health_port = std::env::var("HEALTH_PORT").unwrap_or_else(|_| "8000".to_string()).parse::<u16>().unwrap_or(8000);
+        // An unparsable address falls back to loopback, the safe choice, not to every interface.
+        let health_bind = std::env::var("HEALTH_BIND")
+            .ok()
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let trigger_token = Some(read_secret("TRIGGER_TOKEN", "")?).filter(|t| !t.is_empty());
         let queue_size = std::env::var("QUEUE_SIZE").unwrap_or_else(|_| "5000".to_string()).parse::<usize>().unwrap_or(5000).max(1);
         let progress_log_interval =
             std::env::var("PROGRESS_LOG_INTERVAL").unwrap_or_else(|_| "1000".to_string()).parse::<usize>().unwrap_or(1000).max(1);
@@ -104,6 +135,8 @@ impl ExtractorConfig {
             discogs_root,
             periodic_check_days,
             health_port,
+            health_bind,
+            trigger_token,
             max_workers,
             batch_size,
             queue_size,
