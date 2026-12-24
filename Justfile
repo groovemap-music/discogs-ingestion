@@ -116,6 +116,7 @@ contract-check:
 repository-check:
     mise exec -- python scripts/check-repository.py
     mise exec -- python scripts/check_error_logging.py
+    mise exec -- python scripts/check_image_toolchain.py
 
 # Keep: this focused policy test is the fast feedback path for publication-history
 # tooling; `repository-tests` also retains it in the full repository gate.

@@ -1,5 +1,7 @@
-# Build stage
-FROM rust:1.100-slim@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS builder
+# Build stage. The tag's Rust version must equal rust-toolchain.toml's channel, so the shipped
+# binary comes from the compiler that `just check` ran on; scripts/check_image_toolchain.py
+# enforces it, and the RUN below verifies the compiler that the pinned digest actually carries.
+FROM rust:1.100.1-slim@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS builder
 
 # Install build dependencies
 # hadolint ignore=DL3008
@@ -33,6 +35,18 @@ RUN set -eu; \
     install -m 0755 "/tmp/${sccache_release}/sccache" /usr/local/bin/sccache; \
     rm -rf "/tmp/${sccache_release}" "/tmp/${sccache_release}.tar.gz" /tmp/sccache.sha256; \
     sccache --version
+
+# Fail the build if the pinned digest's compiler is not rust-toolchain.toml's channel. The file is
+# copied outside /app so rustup never reads it there: it would download the coverage and lint
+# components it lists, which the release build does not need.
+COPY rust-toolchain.toml /tmp/rust-toolchain.toml
+RUN set -eu; \
+    want="$(sed -n 's/^channel = "\(.*\)"$/\1/p' /tmp/rust-toolchain.toml)"; \
+    have="$(rustc --version | cut -d ' ' -f 2)"; \
+    if [ -z "${want}" ] || [ "${want}" != "${have}" ]; then \
+    echo "builder rustc ${have} does not match rust-toolchain.toml channel '${want}'" >&2; exit 1; \
+    fi; \
+    rm /tmp/rust-toolchain.toml
 
 # Route every rustc invocation below through sccache. SCCACHE_DIR is the BuildKit
 # cache mount declared on both cargo build steps, so objects survive image rebuilds.
