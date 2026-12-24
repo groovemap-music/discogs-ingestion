@@ -13,14 +13,14 @@
   "input": {
     "path": "discogs_20000101_artists.xml.gz",
     "media_type": "application/gzip",
-    "sha256": "5d03fc9b834e266d8458c042e69d4fa28f6d7103a4c9153ffafadcdf62400a77",
+    "sha256": "38a58811fd3d5c216536537192f397b5a6f3241faedc5c0ba48b89a35d06a57d",
     "data_type": "artists",
     "records": 1
   },
   "expected_event_stream": {
     "path": "expected-events-artists.ndjson",
     "media_type": "application/x-ndjson",
-    "sha256": "a5a22fe67e010012f0dc7f8e0221b6dbe251cae85487a2d836a13d4e5d5f8d06",
+    "sha256": "6b24a37aec05b0c76eba4267ca224d30a990e42cb7a24b3f957757a7e3fe3d83",
     "events": 2,
     "exchange": "groovemap-discogs-artists"
   },

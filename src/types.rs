@@ -126,7 +126,16 @@ pub fn calculate_content_hash(data: &serde_json::Value) -> String {
 }
 
 /// Data message containing a parsed record
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// On the wire a data event is one flat JSON object: the envelope's `id` and `sha256`, then
+/// the record's own fields. Every normalized record also holds its id as `data["id"]` (masters
+/// and releases from the `id` attribute, artists and labels from the `<id>` child), so
+/// [`Serialize`] writes the envelope `id` once and leaves `data["id"]` out. Without that the
+/// event carried the key `id` twice, which a strict consumer rejects.
+///
+/// `sha256` is computed over `data` as normalized, `id` included, so the hash of a record is the
+/// same one earlier releases published and consumers do not see every record as changed.
+#[derive(Debug, Clone, Deserialize)]
 pub struct DataMessage {
     pub id: String,
     pub sha256: String,
@@ -135,6 +144,29 @@ pub struct DataMessage {
     /// Raw XML fragment for data quality inspection; never serialized to AMQP
     #[serde(skip)]
     pub raw_xml: Option<Vec<u8>>,
+}
+
+impl Serialize for DataMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeMap};
+
+        let fields = match &self.data {
+            serde_json::Value::Object(map) => Some(map),
+            serde_json::Value::Null => None,
+            other => return Err(S::Error::custom(format!("data message {} holds a non-object record: {other}", self.id))),
+        };
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("sha256", &self.sha256)?;
+        for (key, value) in fields.into_iter().flatten() {
+            // The envelope carries the record id; `sha256` is the envelope's too.
+            if key == "id" || key == "sha256" {
+                continue;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
 }
 
 /// File completion message
