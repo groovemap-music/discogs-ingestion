@@ -226,17 +226,17 @@ pub async fn process_discogs_data(
             let data_types = extracted_data_types(&data_files);
             let mut sent = false;
             match completion_counts(&state_marker, &data_types) {
-                Err(e) => error!("❌ Not sending extraction_complete: {}", e),
+                Err(e) => error!("❌ Not sending extraction_complete: {:#}", e),
                 Ok(counts) => match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
                     Ok(mq) => {
                         match mq.send_extraction_complete(&version, processing_started_at, counts.records, counts.skipped_lines, &data_types).await {
                             Ok(_) => sent = true,
-                            Err(e) => error!("❌ Failed to send extraction_complete message: {}", e),
+                            Err(e) => error!("❌ Failed to send extraction_complete message: {:#}", e),
                         }
                         let _ = mq.close().await;
                     }
                     Err(e) => {
-                        error!("❌ Failed to connect to AMQP for extraction_complete: {}", e);
+                        error!("❌ Failed to connect to AMQP for extraction_complete: {:#}", e);
                     }
                 },
             }
@@ -334,11 +334,11 @@ pub async fn process_discogs_data(
         match task.await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                error!("❌ File processing failed: {}", e);
+                error!("❌ File processing failed: {:#}", e);
                 success = false;
             }
             Err(e) => {
-                error!("❌ Task {} panicked: {}", i, e);
+                error!("❌ Task {} panicked: {:#}", i, e);
                 success = false;
             }
         }
@@ -395,7 +395,7 @@ pub async fn process_discogs_data(
             // Send extraction_complete to all consumer queues
             match counts {
                 Err(e) => {
-                    error!("❌ Not sending extraction_complete: {}", e);
+                    error!("❌ Not sending extraction_complete: {:#}", e);
                     success = false;
                 }
                 Ok(counts) => match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
@@ -403,13 +403,13 @@ pub async fn process_discogs_data(
                         if let Err(e) =
                             mq.send_extraction_complete(&version, processing_started_at, counts.records, counts.skipped_lines, &data_types).await
                         {
-                            error!("❌ Failed to send extraction_complete message: {}", e);
+                            error!("❌ Failed to send extraction_complete message: {:#}", e);
                             success = false;
                         }
                         let _ = mq.close().await;
                     }
                     Err(e) => {
-                        error!("❌ Failed to connect to AMQP for extraction_complete: {}", e);
+                        error!("❌ Failed to connect to AMQP for extraction_complete: {:#}", e);
                         success = false;
                     }
                 },
@@ -724,7 +724,7 @@ pub async fn process_single_file_expecting(
     // connection drop (which RabbitMQ logs as 'client unexpectedly closed TCP connection')
     // with a graceful close.
     if let Err(e) = mq.close().await {
-        warn!("⚠️ Failed to cleanly close per-file MQ connection for {}: {}", file_name, e);
+        warn!("⚠️ Failed to cleanly close per-file MQ connection for {}: {:#}", file_name, e);
     }
 
     let total_count = pipeline_result?;

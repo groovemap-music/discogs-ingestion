@@ -227,7 +227,7 @@ impl StateMarker {
         let contents = match read_result {
             Ok(contents) => contents,
             Err(e) => {
-                warn!("⚠️ Failed to read state marker file, will start fresh: {}", e);
+                warn!("⚠️ Failed to read state marker file, will start fresh: {:#}", e);
                 return Ok(None);
             }
         };
@@ -238,7 +238,7 @@ impl StateMarker {
                 Ok(Some(marker))
             }
             Err(e) => {
-                warn!("⚠️ Failed to parse state marker JSON, will start fresh: {}", e);
+                warn!("⚠️ Failed to parse state marker JSON, will start fresh: {:#}", e);
                 Ok(None)
             }
         }
@@ -283,10 +283,10 @@ impl StateMarker {
                 // the extraction over it.
                 Ok(dir) => {
                     if let Err(e) = dir.sync_all().await {
-                        debug!("⚠️ Could not fsync state marker directory {}: {}", parent.display(), e);
+                        debug!("⚠️ Could not fsync state marker directory {}: {:#}", parent.display(), e);
                     }
                 }
-                Err(e) => debug!("⚠️ Could not open state marker directory {} for fsync: {}", parent.display(), e),
+                Err(e) => debug!("⚠️ Could not open state marker directory {} for fsync: {:#}", parent.display(), e),
             }
         }
 

@@ -95,7 +95,7 @@ impl Downloader {
         if let (Some(marker), Some(path)) = (&mut self.state_marker, &self.marker_path)
             && let Err(e) = marker.save(path).await
         {
-            warn!("⚠️ Failed to save state marker: {}", e);
+            warn!("⚠️ Failed to save state marker: {:#}", e);
         }
     }
 
@@ -195,7 +195,7 @@ impl Downloader {
                             if local_path.exists()
                                 && let Err(e) = fs::remove_file(&local_path).await
                             {
-                                warn!("⚠️ Failed to remove corrupt file {}: {}", filename, e);
+                                warn!("⚠️ Failed to remove corrupt file {}: {:#}", filename, e);
                             }
                             return Err(anyhow::anyhow!("Checksum verification failed for {} against published CHECKSUM", filename));
                         }
@@ -212,7 +212,7 @@ impl Downloader {
                         // Best-effort: a save failure only costs a re-download next run, so
                         // warn and continue rather than abort.
                         if let Err(e) = self.save_metadata() {
-                            warn!("⚠️ Failed to persist metadata after downloading {}: {}", filename, e);
+                            warn!("⚠️ Failed to persist metadata after downloading {}: {:#}", filename, e);
                         }
 
                         // Track file download in state marker with actual downloaded size, and
@@ -233,7 +233,7 @@ impl Downloader {
                         downloaded_files.push(filename.to_string());
                     }
                     Err(e) => {
-                        error!("❌ Failed to download {}: {}", filename, e);
+                        error!("❌ Failed to download {}: {:#}", filename, e);
                         return Err(e).context(format!("Failed to download {}", filename));
                     }
                 }
@@ -319,7 +319,7 @@ impl Downloader {
                     let year_html = match year_response.text().await {
                         Ok(html) => html,
                         Err(e) => {
-                            warn!("⚠️ Failed to read year {} directory body: {}", year, e);
+                            warn!("⚠️ Failed to read year {} directory body: {:#}", year, e);
                             continue;
                         }
                     };
@@ -363,7 +363,7 @@ impl Downloader {
                     continue;
                 }
                 Err(e) => {
-                    warn!("⚠️ Failed to fetch year {} directory: {}", year, e);
+                    warn!("⚠️ Failed to fetch year {} directory: {:#}", year, e);
                     continue;
                 }
             }
@@ -598,7 +598,7 @@ impl Downloader {
                 if local_path.exists()
                     && let Err(e) = fs::remove_file(&local_path).await
                 {
-                    warn!("⚠️ Failed to remove partial file before retry: {}", e);
+                    warn!("⚠️ Failed to remove partial file before retry: {:#}", e);
                 }
                 let delay_ms = RETRY_BASE_DELAY_MS * (1u64 << (attempt - 2));
                 warn!("🔄 Retry {}/{} for {} (waiting {}ms)...", attempt - 1, MAX_DOWNLOAD_RETRIES - 1, filename, delay_ms);
@@ -614,7 +614,7 @@ impl Downloader {
             let response = match self.client.get(&download_url).await {
                 Ok(r) => r,
                 Err(e) => {
-                    let msg = format!("Failed to start HTTP download from {}: {}", download_url, e);
+                    let msg = format!("Failed to start HTTP download from {}: {:#}", download_url, e);
                     warn!("⚠️ Attempt {}/{}: {}", attempt, MAX_DOWNLOAD_RETRIES, msg);
                     last_error = Some(anyhow::anyhow!(msg));
                     continue;
@@ -650,7 +650,7 @@ impl Downloader {
                     Ok(chunk) => {
                         hasher.update(&chunk);
                         if let Err(e) = file.write_all(&chunk).await {
-                            stream_error = Some(anyhow::anyhow!("Failed to write chunk to file: {}", e));
+                            stream_error = Some(anyhow::anyhow!("Failed to write chunk to file: {:#}", e));
                             break;
                         }
                         downloaded += chunk.len() as u64;
@@ -672,26 +672,26 @@ impl Downloader {
                         }
                     }
                     Err(e) => {
-                        stream_error = Some(anyhow::anyhow!("Failed to read HTTP response chunk: {}", e));
+                        stream_error = Some(anyhow::anyhow!("Failed to read HTTP response chunk: {:#}", e));
                         break;
                     }
                 }
             }
 
             if let Some(err) = stream_error {
-                warn!("⚠️ Attempt {}/{} failed for {}: {}", attempt, MAX_DOWNLOAD_RETRIES, filename, err);
+                warn!("⚠️ Attempt {}/{} failed for {}: {:#}", attempt, MAX_DOWNLOAD_RETRIES, filename, err);
                 last_error = Some(err);
                 continue;
             }
 
             if let Err(e) = file.flush().await {
-                warn!("⚠️ Attempt {}/{} failed to flush {}: {}", attempt, MAX_DOWNLOAD_RETRIES, filename, e);
-                last_error = Some(anyhow::anyhow!("Failed to flush file: {}", e));
+                warn!("⚠️ Attempt {}/{} failed to flush {}: {:#}", attempt, MAX_DOWNLOAD_RETRIES, filename, e);
+                last_error = Some(anyhow::anyhow!("Failed to flush file: {:#}", e));
                 continue;
             }
             if let Err(e) = file.sync_data().await {
-                warn!("⚠️ Attempt {}/{} failed to sync {}: {}", attempt, MAX_DOWNLOAD_RETRIES, filename, e);
-                last_error = Some(anyhow::anyhow!("Failed to sync file: {}", e));
+                warn!("⚠️ Attempt {}/{} failed to sync {}: {:#}", attempt, MAX_DOWNLOAD_RETRIES, filename, e);
+                last_error = Some(anyhow::anyhow!("Failed to sync file: {:#}", e));
                 continue;
             }
 
@@ -722,7 +722,7 @@ impl Downloader {
         if local_path.exists()
             && let Err(e) = fs::remove_file(&local_path).await
         {
-            warn!("⚠️ Failed to remove partial file after all retries: {}", e);
+            warn!("⚠️ Failed to remove partial file after all retries: {:#}", e);
         }
 
         crate::telemetry::record_error(crate::telemetry::Stage::Download);
@@ -772,12 +772,12 @@ fn load_metadata(output_directory: &Path) -> Result<HashMap<String, LocalFileInf
             // treating a corrupt one as fatal crash-looped the service forever. Quarantine
             // it and start fresh — the worst case is re-verifying/re-downloading dumps,
             // which `should_download` already handles safely via checksums.
-            warn!("⚠️ Failed to parse metadata file, starting with empty metadata: {}", e);
+            warn!("⚠️ Failed to parse metadata file, starting with empty metadata: {:#}", e);
 
             let corrupt_path = output_directory.join(".discogs_metadata.json.corrupt");
             match std::fs::rename(&metadata_file, &corrupt_path) {
                 Ok(()) => warn!("⚠️ Quarantined corrupt metadata file to: {}", corrupt_path.display()),
-                Err(rename_err) => warn!("⚠️ Failed to quarantine corrupt metadata file: {}", rename_err),
+                Err(rename_err) => warn!("⚠️ Failed to quarantine corrupt metadata file: {:#}", rename_err),
             }
 
             Ok(HashMap::new())

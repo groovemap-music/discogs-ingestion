@@ -150,7 +150,7 @@ impl ElementContext {
         for attr in e.attributes().flatten() {
             let key = attr.key.as_ref().to_owned();
             let value = attr.normalized_value(XmlVersion::Implicit1_0).map(|c| c.into_owned()).unwrap_or_else(|err| {
-                warn!("⚠️ Failed to unescape XML attribute '{}': {}", key, err);
+                warn!("⚠️ Failed to unescape XML attribute '{}': {:#}", key, err);
                 attr.value.as_ref().to_owned()
             });
             ctx.attributes.insert(key, Value::String(value));
@@ -326,7 +326,7 @@ impl XmlParser {
                     // so this is never a skippable "malformed record".
                     crate::telemetry::record_error(crate::telemetry::Stage::Parse);
                     let position = reader.buffer_position();
-                    error!("❌ I/O error reading {:?} at decompressed position {} after {} records: {}", file_path, position, record_count, e);
+                    error!("❌ I/O error reading {:?} at decompressed position {} after {} records: {:#}", file_path, position, record_count, e);
                     return Err(anyhow::Error::new(quick_xml::Error::Io(e))).context(format!(
                         "Failed to read {file_path:?} at decompressed position {position} after {record_count} records (truncated or corrupt gzip?)"
                     ));
@@ -336,7 +336,7 @@ impl XmlParser {
                     // resynchronize on: the document itself is broken.
                     crate::telemetry::record_error(crate::telemetry::Stage::Parse);
                     let position = reader.buffer_position();
-                    error!("❌ XML error outside the <{}> root element of {:?} at position {}: {}", root_element, file_path, position, e);
+                    error!("❌ XML error outside the <{}> root element of {:?} at position {}: {:#}", root_element, file_path, position, e);
                     return Err(e).context(format!("XML error outside the <{root_element}> root element of {file_path:?} at position {position}"));
                 }
                 Err(e) => {
@@ -351,7 +351,7 @@ impl XmlParser {
                     // forward progress and cannot recover — abort rather than spin forever.
                     if position == last_error_position {
                         crate::telemetry::record_error(crate::telemetry::Stage::Parse);
-                        error!("❌ Unrecoverable XML error at position {} (no forward progress): {}", position, e);
+                        error!("❌ Unrecoverable XML error at position {} (no forward progress): {:#}", position, e);
                         return Err(e).context(format!("Unrecoverable XML parse error at position {position}"));
                     }
                     last_error_position = position;
@@ -564,7 +564,7 @@ impl XmlParser {
                                     context.text_content.push('\u{FFFD}');
                                 }
                                 Err(err) => {
-                                    warn!("⚠️ Malformed character reference in XML: {}", err);
+                                    warn!("⚠️ Malformed character reference in XML: {:#}", err);
                                     context.text_content.push('\u{FFFD}');
                                 }
                             }
@@ -650,7 +650,7 @@ fn reconstruct_xml(element_name: &str, value: &Value) -> Vec<u8> {
     use std::io::Cursor;
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     if let Err(e) = write_element(&mut writer, element_name, value) {
-        tracing::warn!("Failed to reconstruct XML for violation report: {e}");
+        tracing::warn!("Failed to reconstruct XML for violation report: {e:#}");
         return Vec::new();
     }
     writer.into_inner().into_inner()
