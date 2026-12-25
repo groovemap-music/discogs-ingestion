@@ -14,21 +14,24 @@ REQUIRED_TOOL = re.compile(r"(?<![\w./-])(python(?:3(?:\.\d+)*)?|uvx?|gitleaks)(
 MISE_BOUNDARY = re.compile(r"\bmise\s+exec\s+--\s*$")
 
 # The publication-hygiene recipe from automation docs/interfaces.md ("Run publication hygiene
-# locally", automation SHA 64829cf6875e9888e3277cccd3c94d9792cc1219), copied unchanged. Its
-# `python3 -I -B` is exempt from the mise rule because the recipe is fleet-owned: it mirrors the
-# interpreter choice reusable-ci.yml makes on the runner, and the script it runs is stdlib-only,
-# so routing it through `mise exec` locally would make local and CI runs differ. The exemption
-# applies only while the Justfile contains this recipe byte for byte; any edit to it, or any
-# other bare interpreter, still fails the rule.
+# locally"), with its sed pin extraction replaced by scripts/verify_automation_pin.py, which
+# proves the pinned SHA is the release its `# vX.Y.Z` comment names. Its `python3 -I -B` is
+# exempt from the mise rule: the recipe mirrors the interpreter choice reusable-ci.yml makes on
+# the runner, and the scripts it runs are stdlib-only, so routing them through `mise exec`
+# locally would make local and CI runs differ. The exemption applies only while the Justfile
+# contains this recipe byte for byte; any edit to it, or any other bare interpreter, still
+# fails the rule.
 HYGIENE_RECIPE = r"""# CI's required publication-hygiene step, at the revision this repository pins reusable-ci.yml to.
+# `--fetch` first proves the pinned SHA is the commit its `# vX.Y.Z` tag peels to in
+# groovemap-music/automation, and fetches exactly that verified SHA (needs network).
 hygiene *args:
     #!/usr/bin/env bash
     set -euo pipefail
     set -- {{args}}
-    pin="$(cat .github/workflows/*.yml | sed -nE 's#^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*groovemap-music/automation/\.github/workflows/reusable-ci\.yml@([^[:space:]]+).*#\2#p' | sort -u)"
-    if [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
-      echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
-      exit 2
+    if [[ "${1:-}" == --fetch ]]; then
+      pin="$(python3 -I -B scripts/verify_automation_pin.py --verify --print-pin reusable-ci.yml)"
+    else
+      pin="$(python3 -I -B scripts/verify_automation_pin.py --print-pin reusable-ci.yml)"
     fi
     cache="$(git rev-parse --git-common-dir)/publication-hygiene"
     script="$cache/$pin.py"
