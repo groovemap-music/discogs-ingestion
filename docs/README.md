@@ -10,6 +10,7 @@
   cleanup, restart, integrity, and paired-repository comparison guarantees.
 - [Runtime identity](runtime-identity.md) — repository, image, service, and RabbitMQ names.
 - [Publication readiness](publication-readiness.md) — release-history and approval gates.
+- [Shared-workflow pin](automation-pin.md) — how the `groovemap-music/automation` pin is verified.
 - [Catalog event contract](../contracts/catalog-events/README.md) — generated artifacts.
 - [Extractor smoke contract](../contracts/extractor-smoke/README.md) — versioned synthetic dump and expected RabbitMQ events.
 - [Producer normalization decision](decisions/0001-producer-normalization-boundary.md).

@@ -6,14 +6,16 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
-AUTOMATION_CI_REVISION = "8e00573c94eac5e4f9a5cad6b989b51f6572fde5"
-AUTOMATION_RELEASE_REVISION = "8e00573c94eac5e4f9a5cad6b989b51f6572fde5"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import verify_automation_pin  # noqa: E402
 
 
 def require(condition: bool, message: str) -> None:
@@ -132,17 +134,23 @@ check_conceptual_diagrams()
 
 ci_workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 release_workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-automation_ci = (
-    "groovemap-music/automation/.github/workflows/reusable-ci.yml@"
-    f"{AUTOMATION_CI_REVISION}"
+# Pins must keep the exact shape `@<40 lowercase hex> # vX.Y.Z` (parsing fails closed); the
+# SHA itself is Dependabot's to move, and `just hygiene --fetch` plus the "Automation pin" job
+# prove it is the release the comment names.
+try:
+    automation_pins = verify_automation_pin.parse_workflows(ROOT / ".github" / "workflows")
+    verify_automation_pin.pin_for(automation_pins, "reusable-ci.yml")
+    verify_automation_pin.pin_for(automation_pins, "reusable-release.yml")
+except verify_automation_pin.PinError as error:
+    raise SystemExit(str(error)) from error
+require(
+    {pin[0] for pin in automation_pins if pin[2] == "reusable-ci.yml"} == {"ci.yml"},
+    "CI must call the shared reusable-ci.yml workflow",
 )
-automation_release = (
-    "groovemap-music/automation/.github/workflows/reusable-release.yml@"
-    f"{AUTOMATION_RELEASE_REVISION}"
+require(
+    {pin[0] for pin in automation_pins if pin[2] == "reusable-release.yml"} == {"release.yml"},
+    "release must call the shared reusable-release.yml workflow",
 )
-
-require(f"uses: {automation_ci}" in ci_workflow, "CI must pin the reviewed shared workflow commit")
-require(f"uses: {automation_release}" in release_workflow, "release must pin the reviewed shared workflow commit")
 require(
     re.search(r"(?m)^  attestations: write$", release_workflow) is not None,
     "release caller must grant artifact and image attestation permission",
@@ -155,8 +163,28 @@ require("secrets: inherit" not in ci_workflow, "CI must map only the Codecov sec
 
 jobs_block = ci_workflow.split("\njobs:\n", maxsplit=1)[1]
 require(
-    re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", jobs_block, re.MULTILINE) == ["required"],
+    re.findall(r"^  ([A-Za-z0-9_-]+):\s*$", jobs_block, re.MULTILINE) == ["required", "automation-pin"],
     "normal and Dependabot pull requests must use one identical required job graph",
+)
+# The caller-owned "Automation pin" job must stay a plain job beside the reusable one: least
+# privilege, one pinned checkout without credentials, runner python3, nothing routed through
+# the shared check/setup commands. The operator makes it a required check in the repo ruleset.
+pin_job = jobs_block.split("\n  automation-pin:\n", maxsplit=1)[1]
+require(
+    re.fullmatch(
+        r"    name: Automation pin\n"
+        r"    runs-on: ubuntu-24\.04\n"
+        r"    permissions:\n      contents: read\n"
+        r"    steps:\n"
+        r"      - uses: actions/checkout@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+\n"
+        r"        with:\n          persist-credentials: false\n"
+        r"      - name: [^\n]+\n"
+        r"        run: python3 -I -B scripts/verify_automation_pin\.py --verify\n",
+        pin_job,
+    )
+    is not None,
+    'ci.yml must define the plain "Automation pin" job exactly: contents: read, pinned checkout '
+    "with persist-credentials: false, and scripts/verify_automation_pin.py --verify",
 )
 for marker in (
     "language: rust",
