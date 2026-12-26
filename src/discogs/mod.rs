@@ -540,13 +540,15 @@ pub async fn process_single_file_expecting(
 
     info!("🚀 Starting extraction of {} from {}", data_type, file_name);
 
-    // Mark file processing as started in state marker
-    {
+    // Mark file processing as started in state marker. The marker also names the run's dump
+    // version — the one `extraction_complete` broadcasts — which every record is stamped with.
+    let dump_version = {
         let mut marker = state_marker.lock().await;
         marker.start_file_processing(file_name);
         marker.save(&marker_path).await?;
         info!("📋 Started file processing in state marker: {}", file_name);
-    }
+        marker.current_version.clone()
+    };
 
     // The INTERNAL root span for this file's processing. `parse` and every
     // `publish {destination}` below hang off it, and it stays alive until the whole pipeline
@@ -593,7 +595,8 @@ pub async fn process_single_file_expecting(
             });
 
             // parser -> validator (skip/filter/rules) -> normalizer (normalize + hash) -> batcher
-            let normalizer_handle = tokio::spawn(async move { message_normalizer(validated_receiver, normalized_sender, data_type).await });
+            let normalizer_handle =
+                tokio::spawn(async move { message_normalizer(validated_receiver, normalized_sender, data_type, dump_version).await });
 
             let batcher_config = BatcherConfig {
                 batch_size: config.batch_size,
@@ -658,7 +661,7 @@ pub async fn process_single_file_expecting(
                 .instrument(parse_span)
             });
 
-            let normalizer_handle = tokio::spawn(async move { message_normalizer(parse_receiver, normalized_sender, data_type).await });
+            let normalizer_handle = tokio::spawn(async move { message_normalizer(parse_receiver, normalized_sender, data_type, dump_version).await });
 
             let batcher_config = BatcherConfig {
                 batch_size: config.batch_size,
@@ -849,7 +852,14 @@ pub async fn message_validator(
 /// container wrappers) with an empty `sha256`. That crashed graphinator (AttributeError iterating
 /// container dicts) and defeated change detection (`"" == ""` skips every future update). Running
 /// this stage in both branches keeps the published shape identical regardless of rules config.
-pub async fn message_normalizer(mut receiver: mpsc::Receiver<DataMessage>, sender: mpsc::Sender<DataMessage>, data_type: DataType) -> Result<()> {
+///
+/// For the same reason this is where each record is stamped with `dump_version`.
+pub async fn message_normalizer(
+    mut receiver: mpsc::Receiver<DataMessage>,
+    sender: mpsc::Sender<DataMessage>,
+    data_type: DataType,
+    dump_version: String,
+) -> Result<()> {
     let data_type_str = data_type.as_str();
     while let Some(mut message) = receiver.recv().await {
         // Normalize the XML-shaped JSON into the flat, consumer-ready format, then compute the
@@ -868,6 +878,7 @@ pub async fn message_normalizer(mut receiver: mpsc::Receiver<DataMessage>, sende
             self::companies::attach_companies_block(&mut message.data);
         }
         message.sha256 = calculate_content_hash(&message.data);
+        message.dump_version.clone_from(&dump_version);
         if sender.send(message).await.is_err() {
             warn!("⚠️ Normalizer: downstream receiver dropped");
             break;

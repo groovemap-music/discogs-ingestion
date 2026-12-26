@@ -90,7 +90,13 @@ rules:
     let (validated_sender, mut validated_receiver) = mpsc::channel::<DataMessage>(10);
 
     // Send a valid message (has name field)
-    let msg = DataMessage { id: "1".to_string(), sha256: "abc".to_string(), data: serde_json::json!({"name": "Aphex Twin"}), raw_xml: None };
+    let msg = DataMessage {
+        id: "1".to_string(),
+        sha256: "abc".to_string(),
+        data: serde_json::json!({"name": "Aphex Twin"}),
+        dump_version: String::new(),
+        raw_xml: None,
+    };
     parse_sender.send(msg).await.unwrap();
     drop(parse_sender);
 
@@ -128,7 +134,13 @@ rules:
     let (validated_sender, mut validated_receiver) = mpsc::channel::<DataMessage>(10);
 
     // Send a message missing the required name field
-    let msg = DataMessage { id: "42".to_string(), sha256: "def".to_string(), data: serde_json::json!({"profile": "test"}), raw_xml: None };
+    let msg = DataMessage {
+        id: "42".to_string(),
+        sha256: "def".to_string(),
+        data: serde_json::json!({"profile": "test"}),
+        dump_version: String::new(),
+        raw_xml: None,
+    };
     parse_sender.send(msg).await.unwrap();
     drop(parse_sender);
 
@@ -170,15 +182,27 @@ rules:
     let (validated_sender, mut validated_receiver) = mpsc::channel::<DataMessage>(10);
 
     // Message 1: valid
-    let msg1 =
-        DataMessage { id: "1".to_string(), sha256: "a".to_string(), data: serde_json::json!({"title": "Good Album", "year": "2000"}), raw_xml: None };
+    let msg1 = DataMessage {
+        id: "1".to_string(),
+        sha256: "a".to_string(),
+        data: serde_json::json!({"title": "Good Album", "year": "2000"}),
+        dump_version: String::new(),
+        raw_xml: None,
+    };
     // Message 2: missing title (error) + year out of range (warning)
-    let msg2 = DataMessage { id: "2".to_string(), sha256: "b".to_string(), data: serde_json::json!({"year": "1800"}), raw_xml: None };
+    let msg2 = DataMessage {
+        id: "2".to_string(),
+        sha256: "b".to_string(),
+        data: serde_json::json!({"year": "1800"}),
+        dump_version: String::new(),
+        raw_xml: None,
+    };
     // Message 3: has title, year ok
     let msg3 = DataMessage {
         id: "3".to_string(),
         sha256: "c".to_string(),
         data: serde_json::json!({"title": "Another Album", "year": "1999"}),
+        dump_version: String::new(),
         raw_xml: None,
     };
 
@@ -223,7 +247,13 @@ rules:
     let (validated_sender, mut validated_receiver) = mpsc::channel::<DataMessage>(10);
 
     let raw_xml = b"<artist><profile>test</profile></artist>".to_vec();
-    let msg = DataMessage { id: "77".to_string(), sha256: "xyz".to_string(), data: serde_json::json!({"profile": "test"}), raw_xml: Some(raw_xml) };
+    let msg = DataMessage {
+        id: "77".to_string(),
+        sha256: "xyz".to_string(),
+        data: serde_json::json!({"profile": "test"}),
+        dump_version: String::new(),
+        raw_xml: Some(raw_xml),
+    };
     parse_sender.send(msg).await.unwrap();
     drop(parse_sender);
 
@@ -274,6 +304,7 @@ rules:
             id: i.to_string(),
             sha256: format!("hash{}", i),
             data: serde_json::json!({"name": format!("Artist {}", i)}),
+            dump_version: String::new(),
             raw_xml: None,
         };
         parse_sender.send(msg).await.unwrap();
@@ -306,7 +337,7 @@ rules:
     let (parse_sender, parse_receiver) = mpsc::channel::<DataMessage>(10);
     let (validated_sender, mut validated_receiver) = mpsc::channel::<DataMessage>(10);
 
-    let msg = DataMessage { id: "1".to_string(), sha256: "a".to_string(), data: serde_json::json!({}), raw_xml: None };
+    let msg = DataMessage { id: "1".to_string(), sha256: "a".to_string(), data: serde_json::json!({}), dump_version: String::new(), raw_xml: None };
     parse_sender.send(msg).await.unwrap();
     drop(parse_sender);
 
@@ -341,17 +372,19 @@ async fn test_message_normalizer_normalizes_and_hashes_without_rules() {
             "name": "Aphex Twin",
             "members": {"name": [{"@id": "7", "#text": "Richard D. James"}]}
         }),
+        dump_version: String::new(),
         raw_xml: None,
     };
     in_sender.send(msg).await.unwrap();
     drop(in_sender);
 
-    message_normalizer(in_receiver, out_sender, DataType::Artists).await.unwrap();
+    message_normalizer(in_receiver, out_sender, DataType::Artists, "20260101".to_string()).await.unwrap();
 
     let got = out_receiver.recv().await.unwrap();
 
     // Content hash is now populated so downstream change detection works.
     assert!(!got.sha256.is_empty(), "normalizer must populate sha256");
+    assert_eq!(got.dump_version, "20260101", "normalizer must stamp the dump version");
 
     // members is unwrapped into a flat array of objects with `@`/`#text` keys stripped —
     // the shape graphinator's `[m for m in members if m.get('id')]` requires.
@@ -372,9 +405,12 @@ async fn test_message_normalizer_hash_is_deterministic() {
     async fn normalize_one(record: serde_json::Value) -> DataMessage {
         let (in_sender, in_receiver) = mpsc::channel::<DataMessage>(1);
         let (out_sender, mut out_receiver) = mpsc::channel::<DataMessage>(1);
-        in_sender.send(DataMessage { id: "1".to_string(), sha256: String::new(), data: record, raw_xml: None }).await.unwrap();
+        in_sender
+            .send(DataMessage { id: "1".to_string(), sha256: String::new(), data: record, dump_version: String::new(), raw_xml: None })
+            .await
+            .unwrap();
         drop(in_sender);
-        message_normalizer(in_receiver, out_sender, DataType::Artists).await.unwrap();
+        message_normalizer(in_receiver, out_sender, DataType::Artists, "20260101".to_string()).await.unwrap();
         out_receiver.recv().await.unwrap()
     }
 
@@ -383,6 +419,32 @@ async fn test_message_normalizer_hash_is_deterministic() {
     let b = normalize_one(record).await;
     assert_eq!(a.sha256, b.sha256);
     assert!(!a.sha256.is_empty());
+}
+
+/// A record unchanged between dumps keeps its hash: `dump_version` is envelope, not content.
+#[tokio::test]
+async fn test_message_normalizer_hash_excludes_dump_version() {
+    async fn normalize_one(dump_version: &str) -> DataMessage {
+        let (in_sender, in_receiver) = mpsc::channel::<DataMessage>(1);
+        let (out_sender, mut out_receiver) = mpsc::channel::<DataMessage>(1);
+        let message = DataMessage {
+            id: "1".to_string(),
+            sha256: String::new(),
+            dump_version: String::new(),
+            data: serde_json::json!({"id": "1", "name": "Aphex Twin"}),
+            raw_xml: None,
+        };
+        in_sender.send(message).await.unwrap();
+        drop(in_sender);
+        message_normalizer(in_receiver, out_sender, DataType::Artists, dump_version.to_string()).await.unwrap();
+        out_receiver.recv().await.unwrap()
+    }
+
+    let older = normalize_one("20260101").await;
+    let newer = normalize_one("20260201").await;
+    assert_ne!(older.dump_version, newer.dump_version);
+    assert_eq!(older.sha256, newer.sha256);
+    assert_eq!(older.sha256, crate::types::calculate_content_hash(&older.data));
 }
 
 // ── extraction_complete scope for one-shot and partial runs ─────────────────

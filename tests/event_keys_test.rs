@@ -1,5 +1,6 @@
 //! The bytes of a published `data` event: one flat object whose keys are unique and carry no XML
-//! attribute prefix, for every entity type, in the shape real Discogs dumps have.
+//! attribute prefix, and that carries the run's `dump_version`, for every entity type, in the
+//! shape real Discogs dumps have.
 //!
 //! Finding F12 (gm-discogs-ingestion-jbo): every data event carried the key `id` twice, once
 //! from the envelope and once from the record (`{"type":"data","id":"1","sha256":"..","id":"1",..}`),
@@ -92,6 +93,9 @@ const RELEASES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </release>
 </releases>"#;
 
+/// The dump version every record of a run is stamped with.
+const DUMP_VERSION: &str = "20260101";
+
 /// Parse a gzipped dump of `xml` and normalize it, as the extractor does with no rules file, then
 /// serialize each record as the publisher does.
 async fn published(data_type: DataType, xml: &str) -> Vec<Vec<u8>> {
@@ -103,7 +107,7 @@ async fn published(data_type: DataType, xml: &str) -> Vec<Vec<u8>> {
 
     let (parsed_tx, parsed_rx) = mpsc::channel::<DataMessage>(64);
     let (normal_tx, mut normal_rx) = mpsc::channel::<DataMessage>(64);
-    let normalizer = tokio::spawn(message_normalizer(parsed_rx, normal_tx, data_type));
+    let normalizer = tokio::spawn(message_normalizer(parsed_rx, normal_tx, data_type, DUMP_VERSION.to_string()));
     XmlParser::new(data_type, parsed_tx).parse_file(file.path()).await.unwrap();
     let mut payloads = Vec::new();
     while let Some(message) = normal_rx.recv().await {
@@ -129,6 +133,7 @@ async fn every_entity_type_publishes_unique_keys_and_no_attribute_prefix() {
             assert_eq!(event["type"], "data");
             assert_eq!(event["id"], *id, "{data_type}: the event's one `id` is the record's id");
             assert_eq!(event["sha256"].as_str().map(str::len), Some(64), "{data_type}: the content hash is set");
+            assert_eq!(event["dump_version"], DUMP_VERSION, "{data_type}: the published bytes carry the run's dump version");
         }
     }
 }
@@ -143,6 +148,7 @@ async fn the_content_hash_still_covers_the_record_id() {
     let record = event.as_object_mut().unwrap();
     record.remove("type");
     record.remove("sha256");
+    record.remove("dump_version");
     assert_eq!(discogs_ingestion::types::calculate_content_hash(&event), published_hash);
 }
 

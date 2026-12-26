@@ -127,8 +127,8 @@ pub fn calculate_content_hash(data: &serde_json::Value) -> String {
 
 /// Data message containing a parsed record
 ///
-/// On the wire a data event is one flat JSON object: the envelope's `id` and `sha256`, then
-/// the record's own fields. Every normalized record also holds its id as `data["id"]` (masters
+/// On the wire a data event is one flat JSON object: the envelope's `id`, `sha256` and
+/// `dump_version`, then the record's own fields. Every normalized record also holds its id as `data["id"]` (masters
 /// and releases from the `id` attribute, artists and labels from the `<id>` child), so
 /// [`Serialize`] writes the envelope `id` once and leaves `data["id"]` out. Without that the
 /// event carried the key `id` twice, which a strict consumer rejects.
@@ -139,6 +139,13 @@ pub fn calculate_content_hash(data: &serde_json::Value) -> String {
 pub struct DataMessage {
     pub id: String,
     pub sha256: String,
+    /// The Discogs dump version (YYYYMMDD) this record was extracted from: the same value the
+    /// run's `extraction_complete` message carries as `version`. Deliberately outside the
+    /// `sha256` content hash, so a record that is unchanged between dumps keeps its hash.
+    /// Optional on the wire, as the v1 contract declares it: a record published before the field
+    /// existed reads back with it empty, and [`Serialize`] never writes an empty value.
+    #[serde(default)]
+    pub dump_version: String,
     #[serde(flatten)]
     pub data: serde_json::Value,
     /// Raw XML fragment for data quality inspection; never serialized to AMQP
@@ -150,17 +157,26 @@ impl Serialize for DataMessage {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::{Error, SerializeMap};
 
-        let fields = match &self.data {
+        // Destructured without `..` on purpose: a field added to `DataMessage` does not compile
+        // until it is written here (or skipped, like `raw_xml`). This serializer replaced a serde
+        // derive, so a field's serde attributes alone no longer put it on the wire.
+        let Self { id, sha256, dump_version, data, raw_xml: _ } = self;
+        let fields = match data {
             serde_json::Value::Object(map) => Some(map),
             serde_json::Value::Null => None,
-            other => return Err(S::Error::custom(format!("data message {} holds a non-object record: {other}", self.id))),
+            other => return Err(S::Error::custom(format!("data message {id} holds a non-object record: {other}"))),
         };
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("id", &self.id)?;
-        map.serialize_entry("sha256", &self.sha256)?;
+        map.serialize_entry(ID_KEY, id)?;
+        map.serialize_entry(SHA256_KEY, sha256)?;
+        // Optional on the wire (additive within v1): an empty value is never written.
+        if !dump_version.is_empty() {
+            map.serialize_entry(DUMP_VERSION_KEY, dump_version)?;
+        }
         for (key, value) in fields.into_iter().flatten() {
-            // The envelope carries the record id; `sha256` is the envelope's too.
-            if key == "id" || key == "sha256" {
+            // The envelope carries the record id; `sha256` and `dump_version` are the
+            // envelope's too, so a record field of any of these names is never written twice.
+            if DATA_ENVELOPE_KEYS.contains(&key.as_str()) {
                 continue;
             }
             map.serialize_entry(key, value)?;
@@ -168,6 +184,13 @@ impl Serialize for DataMessage {
         map.end()
     }
 }
+
+const ID_KEY: &str = "id";
+const SHA256_KEY: &str = "sha256";
+const DUMP_VERSION_KEY: &str = "dump_version";
+
+/// The keys a data event's envelope writes before the record's own fields.
+const DATA_ENVELOPE_KEYS: [&str; 3] = [ID_KEY, SHA256_KEY, DUMP_VERSION_KEY];
 
 /// File completion message
 #[derive(Debug, Clone, Serialize, Deserialize)]

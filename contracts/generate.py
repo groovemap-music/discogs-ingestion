@@ -121,8 +121,8 @@ def queue_name(consumer: str, entity: str) -> str:
 '''
 
 
-def fixture(name: str, payload: dict[str, Any]) -> str:
-    return json_text({"type": "data", "id": f"contract-{SOURCE}-{name}", "sha256": "", **payload})
+def fixture(name: str, dump_version: str, payload: dict[str, Any]) -> str:
+    return json_text({"type": "data", "id": f"contract-{SOURCE}-{name}", "sha256": "", "dump_version": dump_version, **payload})
 
 
 def render_all() -> dict[Path, str]:
@@ -130,6 +130,9 @@ def render_all() -> dict[Path, str]:
     if definition["source"]["name"] != SOURCE:
         raise ValueError("definition is not Discogs-owned")
     manifest = source_manifest(definition)
+    # One version for the whole fixture extraction: the data fixtures carry it as
+    # `dump_version` and the extraction_complete fixture as `version`, as a real run does.
+    fixture_dump_version = definition["fixture_dump_version"]
     rendered = {
         CONTRACT_ROOT / "contract.json": json_text(manifest),
         CONTRACT_ROOT / "bindings" / "python" / "catalog_contract.py": render_python(manifest),
@@ -139,13 +142,13 @@ def render_all() -> dict[Path, str]:
             "timestamp": "2000-01-01T00:00:00Z", "total_processed": 1, SKIPPED_LINES_FIELD: 0,
         }),
         CONTRACT_ROOT / "fixtures" / "extraction-complete.json": json_text({
-            "type": "extraction_complete", "version": "contract-fixture",
+            "type": "extraction_complete", "version": fixture_dump_version,
             "started_at": "2000-01-01T00:00:00Z", "timestamp": "2000-01-01T00:00:01Z",
             "record_counts": {"artists": 1}, SKIPPED_LINE_COUNTS_FIELD: {"artists": 0},
         }),
     }
     for name, payload in definition["fixture_payloads"].items():
-        rendered[CONTRACT_ROOT / "fixtures" / f"{SOURCE}-{name}.data.json"] = fixture(name, payload)
+        rendered[CONTRACT_ROOT / "fixtures" / f"{SOURCE}-{name}.data.json"] = fixture(name, fixture_dump_version, payload)
     return rendered
 
 

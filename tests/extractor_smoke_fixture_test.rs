@@ -231,6 +231,14 @@ async fn run_manifest(manifest_name: &str, data_type: DataType, data_dir: &Path)
     assert_eq!(actual.len(), expected.len() + 1, "the whole production run also emits extraction_complete");
     normalize_dynamic_fields(&mut actual[..expected.len()], &manifest);
 
+    let version = actual.last().unwrap()["version"].clone();
+    let data: Vec<&Value> = actual.iter().filter(|event| event["type"] == "data").collect();
+    assert_eq!(data.len(), 1, "{manifest_name} publishes its one record");
+    for event in data {
+        assert_eq!(event["dump_version"], "20000101", "{manifest_name} stamps the dump version");
+        assert_eq!(event["dump_version"], version, "{manifest_name} matches extraction_complete.version");
+    }
+
     Run { manifest, expected, actual, exchanges: publisher.exchanges(), completions: publisher.completions(), progress }
 }
 
