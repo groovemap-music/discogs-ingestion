@@ -8,7 +8,7 @@
     "name": "groovemap.catalog-events",
     "version": 1,
     "schema": "../../catalog-events/v1/schemas/event.schema.json",
-    "schema_sha256": "5e819b4142e9456219cf8aeda752310dc4ec16b40649b025b5d9297ef779f398"
+    "schema_sha256": "02c27792a4cd4b332c4444981ff0b724cecb8df6bd22e2bcf930f252433d6114"
   },
   "input": {
     "path": "discogs_20000101_releases.xml.gz",
@@ -20,7 +20,7 @@
   "expected_event_stream": {
     "path": "expected-events.ndjson",
     "media_type": "application/x-ndjson",
-    "sha256": "6c249f6244b4586e2fce5a05fc5bb2d28fc85f6d4e54f90ed7e9cdae640953a9",
+    "sha256": "ae3101bfbdb3a8be81337a72b1ff6d9f4d1dceab3ecd18cbae047eb9f886f1e0",
     "events": 2,
     "exchange": "groovemap-discogs-releases"
   },

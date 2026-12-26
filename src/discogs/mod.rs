@@ -10,10 +10,11 @@ pub mod local_manifest;
 pub mod media;
 pub mod normalize;
 pub mod parser;
+pub mod retention;
 pub mod rules;
 
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -26,8 +27,8 @@ use tracing::{Instrument, debug, error, info, warn};
 use crate::config::ExtractorConfig;
 use crate::message_queue::MessagePublisher;
 use crate::runtime::{
-    BatcherConfig, ExtractionStatus, ExtractorState, MessageQueueFactory, initial_run_outcome, message_batcher, message_publisher, progress_reporter,
-    reset_status_after_failed_check, spawn_shutdown_flag_monitor, wait_for_trigger,
+    BatcherConfig, CheckSchedule, ExtractionStatus, ExtractorState, MessageQueueFactory, initial_run_outcome, message_batcher, message_publisher,
+    progress_reporter, reset_status_after_failed_check, spawn_shutdown_flag_monitor, wait_for_trigger,
 };
 use crate::state_marker::{PhaseStatus, ProcessingDecision, StateMarker};
 use crate::telemetry;
@@ -52,7 +53,7 @@ pub async fn process_discogs_data(
     // Record extraction start time for consumer cleanup coordination
     let extraction_started_at = chrono::Utc::now();
 
-    // Mirror of the MusicBrainz guard: never begin a new run (status Running, S3 listing,
+    // Never begin a new run (status Running, dump listing,
     // multi-GB downloads) when shutdown has already been requested.
     if shutdown_flag.load(Ordering::SeqCst) {
         info!("🛑 Shutdown requested, not starting Discogs extraction");
@@ -67,18 +68,21 @@ pub async fn process_discogs_data(
         s.completed_files.clear();
         s.active_connections.clear();
         s.error_count = 0;
+        s.malformed_records = ExtractionProgress::default();
         s.extraction_status = ExtractionStatus::Running;
     }
 
     // Get file list to determine version
-    let available_files = downloader.list_s3_files().await.context("Failed to list S3 files")?;
+    let available_files = downloader.list_dump_files().await.context("Failed to list dump files")?;
     let latest_files = downloader.get_latest_monthly_files(&available_files)?;
 
     if latest_files.is_empty() {
-        warn!("⚠️ No data files found");
+        // Nothing to process is a failed check, never a success: a source that yields no
+        // files has stopped delivering (for the public listing, the page markup changed).
+        error!("❌ No data files found: the source listed no complete dump set");
         let mut s = state.write().await;
-        s.extraction_status = ExtractionStatus::Completed;
-        return Ok(true);
+        s.extraction_status = ExtractionStatus::Failed;
+        return Err(anyhow::anyhow!("No complete Discogs dump set found: the source listed no data files"));
     }
 
     // Extract version from first filename
@@ -123,6 +127,7 @@ pub async fn process_discogs_data(
     match decision {
         ProcessingDecision::Skip => {
             info!("✅ Version {} already processed, skipping", version);
+            apply_retention(&config, &version).await;
             let mut s = state.write().await;
             s.extraction_status = ExtractionStatus::Completed;
             return Ok(true);
@@ -180,6 +185,7 @@ pub async fn process_discogs_data(
                     && let Some(dt) = extract_data_type(file_name)
                 {
                     s.extraction_progress.add(dt, file_state.records_extracted);
+                    s.malformed_records.add(dt, file_state.malformed_records);
                 }
             }
         }
@@ -219,28 +225,24 @@ pub async fn process_discogs_data(
             state_marker.complete_processing();
             state_marker.save(&marker_path).await?;
 
-            // Build record counts from the persisted per-file progress. Use data type
-            // names (e.g., "artists") as keys — consistent with the normal completion
-            // path so consumers can look up counts reliably.
-            let mut record_counts = HashMap::new();
-            for (file_name, file_state) in &state_marker.processing_phase.progress_by_file {
-                if let Some(dt) = extract_data_type(file_name) {
-                    record_counts.insert(dt.to_string(), file_state.records_extracted);
-                }
-            }
-
+            // Build the counts from the persisted per-file progress, keyed by data type name
+            // (e.g., "artists") — consistent with the normal completion path.
+            let data_types = extracted_data_types(&data_files);
             let mut sent = false;
-            match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
-                Ok(mq) => {
-                    match mq.send_extraction_complete(&version, processing_started_at, record_counts, &extracted_data_types(&data_files)).await {
-                        Ok(_) => sent = true,
-                        Err(e) => error!("❌ Failed to send extraction_complete message: {}", e),
+            match completion_counts(&state_marker, &data_types) {
+                Err(e) => error!("❌ Not sending extraction_complete: {:#}", e),
+                Ok(counts) => match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
+                    Ok(mq) => {
+                        match mq.send_extraction_complete(&version, processing_started_at, counts.records, counts.skipped_lines, &data_types).await {
+                            Ok(_) => sent = true,
+                            Err(e) => error!("❌ Failed to send extraction_complete message: {:#}", e),
+                        }
+                        let _ = mq.close().await;
                     }
-                    let _ = mq.close().await;
-                }
-                Err(e) => {
-                    error!("❌ Failed to connect to AMQP for extraction_complete: {}", e);
-                }
+                    Err(e) => {
+                        error!("❌ Failed to connect to AMQP for extraction_complete: {:#}", e);
+                    }
+                },
             }
 
             if sent {
@@ -261,6 +263,9 @@ pub async fn process_discogs_data(
             }
         }
 
+        if broadcast_ok {
+            apply_retention(&config, &version).await;
+        }
         let mut s = state.write().await;
         s.extraction_status = if broadcast_ok {
             ExtractionStatus::Completed
@@ -278,6 +283,10 @@ pub async fn process_discogs_data(
     let semaphore = Arc::new(tokio::sync::Semaphore::new(config.max_workers)); // Limit concurrent files
     let mut tasks = Vec::new();
     let state_marker_arc = Arc::new(tokio::sync::Mutex::new(state_marker));
+    let declared_counts: HashMap<String, u64> = pending_files
+        .iter()
+        .filter_map(|file| downloader.declared_record_count(file).map(|count| (file.clone(), count)))
+        .collect();
 
     for (idx, file) in pending_files.iter().enumerate() {
         debug!("📋 Spawning task {} for file: {}", idx, file);
@@ -290,6 +299,7 @@ pub async fn process_discogs_data(
         let mq_factory = mq_factory.clone();
         let compiled_rules = compiled_rules.clone();
         let shutdown_flag = shutdown_flag.clone();
+        let declared = declared_counts.get(&file).copied();
 
         let task: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async move {
             let _permit = semaphore.acquire().await?;
@@ -307,7 +317,7 @@ pub async fn process_discogs_data(
                 .await
                 .context("Failed to connect to message queue")?;
 
-            process_single_file(&file, config, state, state_marker_arc.clone(), marker_path.clone(), mq, compiled_rules).await?;
+            process_single_file_expecting(&file, config, state, state_marker_arc.clone(), marker_path.clone(), mq, compiled_rules, declared).await?;
 
             info!("✅ Completed processing: {}", file);
             Ok(())
@@ -327,15 +337,19 @@ pub async fn process_discogs_data(
 
     // Wait for all tasks
     let mut success = true;
+    let mut failed_files: Vec<String> = Vec::new();
     for (i, task) in tasks.into_iter().enumerate() {
+        let file = pending_files.get(i).cloned().unwrap_or_else(|| format!("task {i}"));
         match task.await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
-                error!("❌ File processing failed: {}", e);
+                error!("❌ File processing failed: {:#}", e);
+                failed_files.push(file);
                 success = false;
             }
             Err(e) => {
-                error!("❌ Task {} panicked: {}", i, e);
+                error!("❌ Task {} panicked: {:#}", i, e);
+                failed_files.push(file);
                 success = false;
             }
         }
@@ -375,9 +389,6 @@ pub async fn process_discogs_data(
     // Log completion and send extraction_complete only if all tasks succeeded
     {
         let s = state.read().await;
-        info!("🎉 All processing complete! Finished files: {:?}", s.completed_files);
-        info!("📊 Final statistics: {} total records extracted", s.extraction_progress.total());
-
         if success {
             // Build per-type record counts from the PERSISTED per-file progress, NOT the
             // per-run ExtractionProgress. That counter is reset at the top of every
@@ -386,32 +397,30 @@ pub async fn process_discogs_data(
             // via pending_files) would report 0. progress_by_file holds the true totals for
             // every completed file — matching the all-files-already-processed early path.
             drop(s); // Release read lock before locking the state marker / async MQ operations
-            let record_counts = {
-                let state_marker = state_marker_arc.lock().await;
-                let mut rc = HashMap::new();
-                for (file_name, file_state) in &state_marker.processing_phase.progress_by_file {
-                    if let Some(dt) = extract_data_type(file_name) {
-                        rc.insert(dt.to_string(), file_state.records_extracted);
-                    }
-                }
-                rc
-            };
+            let data_types = extracted_data_types(&data_files);
+            let counts = completion_counts(&*state_marker_arc.lock().await, &data_types);
 
             // Send extraction_complete to all consumer queues
-            match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
-                Ok(mq) => {
-                    if let Err(e) =
-                        mq.send_extraction_complete(&version, processing_started_at, record_counts, &extracted_data_types(&data_files)).await
-                    {
-                        error!("❌ Failed to send extraction_complete message: {}", e);
-                        success = false;
-                    }
-                    let _ = mq.close().await;
-                }
+            match counts {
                 Err(e) => {
-                    error!("❌ Failed to connect to AMQP for extraction_complete: {}", e);
+                    error!("❌ Not sending extraction_complete: {:#}", e);
                     success = false;
                 }
+                Ok(counts) => match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
+                    Ok(mq) => {
+                        if let Err(e) =
+                            mq.send_extraction_complete(&version, processing_started_at, counts.records, counts.skipped_lines, &data_types).await
+                        {
+                            error!("❌ Failed to send extraction_complete message: {:#}", e);
+                            success = false;
+                        }
+                        let _ = mq.close().await;
+                    }
+                    Err(e) => {
+                        error!("❌ Failed to connect to AMQP for extraction_complete: {:#}", e);
+                        success = false;
+                    }
+                },
             }
         } else {
             drop(s);
@@ -423,11 +432,19 @@ pub async fn process_discogs_data(
         }
     }
 
+    // Summarise only now: a failed extraction_complete broadcast above also flips `success`.
+    {
+        let s = state.read().await;
+        log_run_summary(success, shutdown_requested, &failed_files, &s.completed_files, s.extraction_progress.total());
+    }
+
     // Mark extraction complete in state marker only after extraction_complete was sent
     if success {
         let mut sm = state_marker_arc.lock().await;
         sm.complete_extraction();
         sm.save(&marker_path).await?;
+        drop(sm);
+        apply_retention(&config, &version).await;
     }
 
     // Update extraction status based on result
@@ -439,6 +456,40 @@ pub async fn process_discogs_data(
     Ok(success)
 }
 
+/// Names joined for a log line, sorted, or `none` when empty (a bare `{}` reads as a bug).
+fn describe_files<'a>(files: impl IntoIterator<Item = &'a String>) -> String {
+    let mut names: Vec<&str> = files.into_iter().map(String::as_str).collect();
+    names.sort_unstable();
+    if names.is_empty() { "none".to_string() } else { names.join(", ") }
+}
+
+/// End-of-processing summary. The success lines are logged only for a run that succeeded; a
+/// failed or interrupted run logs one error/warn summary instead, so the log tail never claims
+/// completion right after errors.
+fn log_run_summary(success: bool, shutdown_requested: bool, failed_files: &[String], finished: &HashSet<String>, records: u64) {
+    if success {
+        info!("🎉 All processing complete! Finished files: {}", describe_files(finished));
+        info!("📊 Final statistics: {} total records extracted", records);
+    } else if shutdown_requested {
+        warn!("🛑 Run interrupted: finished files: {}; records extracted so far: {}", describe_files(finished), records);
+    } else {
+        error!(
+            "❌ Run failed: failed files: {}; finished files: {}; records extracted so far: {}",
+            describe_files(failed_files),
+            describe_files(finished),
+            records
+        );
+    }
+}
+
+/// Delete dump versions older than the newest `DISCOGS_KEEP_VERSIONS` complete ones. A failure
+/// is logged and never fails the extraction: the data was already published.
+async fn apply_retention(config: &ExtractorConfig, version: &str) {
+    if let Err(e) = retention::prune_old_versions(&config.discogs_root, config.keep_versions, version).await {
+        warn!("⚠️ Discogs retention failed: {:#}", e);
+    }
+}
+
 /// Process a single file
 pub async fn process_single_file(
     file_name: &str,
@@ -448,6 +499,41 @@ pub async fn process_single_file(
     marker_path: PathBuf,
     mq: Arc<dyn MessagePublisher>,
     compiled_rules: Option<Arc<CompiledRulesConfig>>,
+) -> Result<()> {
+    process_single_file_expecting(file_name, config, state, state_marker, marker_path, mq, compiled_rules, None).await
+}
+
+/// The mismatch message when a file's parsed record count differs from its manifest's declared
+/// count, or `None` when they agree.
+///
+/// The declared count is the number of records in the dump file. A record the parser read is
+/// counted whether or not it was published afterwards: records dropped on purpose by the
+/// `DATA_QUALITY_RULES` skip rules still count as parsed (the parser counts them before the
+/// rules run), and a malformed record the parser had to drop counts as present in the file
+/// (the separate `DISCOGS_MAX_MALFORMED_RECORDS` limit governs those). So the check is
+/// `records + malformed_records == declared`.
+pub(crate) fn declared_count_mismatch(file_name: &str, declared: u64, summary: &parser::ParseSummary) -> Option<String> {
+    let parsed = summary.records + summary.malformed_records;
+    (parsed != declared).then(|| {
+        format!(
+            "{file_name}: manifest declares {declared} record(s) but {parsed} were parsed ({} well-formed, {} malformed)",
+            summary.records, summary.malformed_records
+        )
+    })
+}
+
+/// [`process_single_file`], also checking the parsed record count against the count the input's
+/// manifest declared (`expected_records`) before the file is announced complete.
+#[allow(clippy::too_many_arguments)]
+pub async fn process_single_file_expecting(
+    file_name: &str,
+    config: Arc<ExtractorConfig>,
+    state: Arc<RwLock<ExtractorState>>,
+    state_marker: Arc<tokio::sync::Mutex<StateMarker>>,
+    marker_path: PathBuf,
+    mq: Arc<dyn MessagePublisher>,
+    compiled_rules: Option<Arc<CompiledRulesConfig>>,
+    expected_records: Option<u64>,
 ) -> Result<()> {
     // Extract data type from filename
     let data_type = extract_data_type(file_name).ok_or_else(|| anyhow::anyhow!("Invalid file format: {}", file_name))?;
@@ -483,7 +569,6 @@ pub async fn process_single_file(
     // EVERY exit path, not just the success tail. Straight-line `?` propagation used to skip
     // both on any error, leaving a phantom active connection in /metrics until the next run's
     // state reset (periodic_check_days away) and tearing the broker connection down abruptly.
-    // The MusicBrainz loop already removes its entry unconditionally; this matches it.
     let pipeline_result: Result<u64> = async {
         // Create channels for processing pipeline
         let (parse_sender, parse_receiver) = mpsc::channel::<DataMessage>(config.queue_size);
@@ -498,7 +583,7 @@ pub async fn process_single_file(
         // rules and no-rules pipelines.
         let (normalized_sender, normalized_receiver) = mpsc::channel::<DataMessage>(config.queue_size);
 
-        let validator_handle = if let Some(rules) = compiled_rules {
+        let summary = if let Some(rules) = compiled_rules {
             let (validated_sender, validated_receiver) = mpsc::channel::<DataMessage>(config.queue_size);
             let rules = rules.clone();
             let discogs_root = config.discogs_root.clone();
@@ -547,7 +632,7 @@ pub async fn process_single_file(
 
             let (parser_result, validator_result, normalizer_result, batcher_result, publisher_result) =
                 tokio::try_join!(parser_handle, handle, normalizer_handle, batcher_handle, publisher_handle)?;
-            let total_count = parser_result?;
+            let summary = parser_result?;
             let report: QualityReport = validator_result?;
             normalizer_result?;
             batcher_result?;
@@ -562,7 +647,7 @@ pub async fn process_single_file(
                 info!("{}", report.format_summary(&version_for_report));
             }
 
-            Some(total_count)
+            summary
         } else {
             // parser -> normalizer (normalize + hash) -> batcher — no validator, but normalization
             // and hashing still happen so consumers receive the same shape as the rules path.
@@ -596,15 +681,54 @@ pub async fn process_single_file(
                 async move { message_publisher(batch_receiver, mq, data_type, state).await }.instrument(span)
             });
 
-            let total_count = parser_handle.await??;
+            let summary = parser_handle.await??;
             normalizer_handle.await??;
             batcher_handle.await??;
             publisher_handle.await??;
 
-            Some(total_count)
+            summary
         };
 
-        let total_count = validator_handle.unwrap_or(0);
+        let total_count = summary.records;
+        let malformed_records = summary.malformed_records;
+
+        // A malformed record is a record that was never published. It is counted for every
+        // file, and past the operator's limit the file is not extracted: announcing it complete
+        // would let a downstream stale-row purge delete the rows those records should have
+        // refreshed. The count and the reason stay in the marker either way.
+        let over_limit = (malformed_records > config.max_malformed_records).then(|| {
+            format!(
+                "{}: {} malformed record(s) skipped (first at decompressed position(s) {:?}), more than DISCOGS_MAX_MALFORMED_RECORDS={}",
+                file_name, malformed_records, summary.first_malformed_positions, config.max_malformed_records
+            )
+        });
+        state.write().await.malformed_records.add(data_type, malformed_records);
+        {
+            let mut marker = state_marker.lock().await;
+            marker.record_malformed_records(file_name, malformed_records, &summary.first_malformed_positions);
+            if let Some(reason) = &over_limit {
+                marker.processing_phase.errors.push(reason.clone());
+                marker.save(&marker_path).await?;
+            }
+        }
+        if let Some(reason) = over_limit {
+            error!("❌ Failing Discogs {} extraction: {}", data_type, reason);
+            anyhow::bail!(reason);
+        }
+
+        // The manifest's declared count must match what was parsed. A mismatch means the dump is
+        // not what the manifest describes, so fail here: before file_complete and
+        // extraction_complete go out, and with the file left not Completed in the marker so a
+        // rerun reprocesses it instead of treating the version as done.
+        if let Some(reason) = expected_records.and_then(|declared| declared_count_mismatch(file_name, declared, &summary)) {
+            {
+                let mut marker = state_marker.lock().await;
+                marker.processing_phase.errors.push(reason.clone());
+                marker.save(&marker_path).await?;
+            }
+            error!("❌ Failing Discogs {} extraction: {}", data_type, reason);
+            anyhow::bail!(reason);
+        }
 
         // Send the file completion message BEFORE marking the file Completed in
         // the state marker. If this AMQP send fails, the marker stays NOT
@@ -613,7 +737,7 @@ pub async fn process_single_file(
         // silently and permanently dropped (the previous "marker first" ordering
         // let an AMQP failure land in the window after the marker was already
         // durably Completed, so a retry would skip the file and never resend).
-        mq.send_file_complete(data_type, file_name, total_count).await?;
+        mq.send_file_complete(data_type, file_name, total_count, malformed_records).await?;
 
         // Now that the completion signal has been durably handed off to the
         // broker, mark the file as completed in the state marker.
@@ -621,7 +745,7 @@ pub async fn process_single_file(
             let mut marker = state_marker.lock().await;
             marker.complete_file_processing(file_name, total_count);
             marker.save(&marker_path).await?;
-            info!("✅ Completed file processing in state marker: {} ({} records)", file_name, total_count);
+            info!("✅ Completed file processing in state marker: {} ({} records, {} malformed skipped)", file_name, total_count, malformed_records);
         }
 
         Ok(total_count)
@@ -652,7 +776,7 @@ pub async fn process_single_file(
     // connection drop (which RabbitMQ logs as 'client unexpectedly closed TCP connection')
     // with a graceful close.
     if let Err(e) = mq.close().await {
-        warn!("⚠️ Failed to cleanly close per-file MQ connection for {}: {}", file_name, e);
+        warn!("⚠️ Failed to cleanly close per-file MQ connection for {}: {:#}", file_name, e);
     }
 
     let total_count = pipeline_result?;
@@ -763,6 +887,44 @@ pub async fn message_normalizer(
     Ok(())
 }
 
+/// The per-type counts an `extraction_complete` broadcast carries.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CompletionCounts {
+    /// `record_counts`: records sent, per data type name.
+    pub records: HashMap<String, u64>,
+    /// `skipped_line_counts`: malformed records dropped, per data type name.
+    pub skipped_lines: HashMap<String, u64>,
+}
+
+/// Build the `extraction_complete` counts from the marker's persisted per-file progress.
+///
+/// Uses the persisted progress, not the per-run counters, so types completed in an earlier
+/// session of a resumed run still report their true totals.
+///
+/// Fails when a type in `data_types` has no count or a count of 0. A consumer reads a type's
+/// `extraction_complete` as "every current record has been sent" and purges the rows it did
+/// not see, so announcing 0 records would wipe the whole type. No completed file has 0
+/// records (the parser fails a dump without any), so this only fires on a marker that
+/// recorded such a file before that rule existed, or on a bug; the run then fails instead.
+pub(crate) fn completion_counts(state_marker: &StateMarker, data_types: &[DataType]) -> Result<CompletionCounts> {
+    let mut counts = CompletionCounts::default();
+    for (file_name, file_state) in &state_marker.processing_phase.progress_by_file {
+        if let Some(dt) = extract_data_type(file_name) {
+            counts.records.insert(dt.to_string(), file_state.records_extracted);
+            counts.skipped_lines.insert(dt.to_string(), file_state.malformed_records);
+        }
+    }
+    let empty: Vec<String> = data_types.iter().map(|dt| dt.to_string()).filter(|dt| counts.records.get(dt).copied().unwrap_or(0) == 0).collect();
+    if !empty.is_empty() {
+        anyhow::bail!(
+            "no records were extracted for {} in version {}; a zero count would make consumers purge every row of that type (reprocess the version with force_reprocess)",
+            empty.join(", "),
+            state_marker.current_version
+        );
+    }
+    Ok(counts)
+}
+
 /// The Discogs data types a run extracted, in canonical order, for the `extraction_complete`
 /// broadcast.
 ///
@@ -845,20 +1007,68 @@ pub async fn run_extraction_loop(
 
     info!("✅ Initial data processing completed successfully");
 
-    // Start periodic check loop
+    // Start periodic check loop. Each check builds a fresh downloader and runs the same
+    // processing function as the initial run.
+    let check = {
+        let (config, state, shutdown, shutdown_flag) = (config.clone(), state.clone(), shutdown.clone(), shutdown_flag.clone());
+        move |force: bool| {
+            let (config, state, shutdown, shutdown_flag) = (config.clone(), state.clone(), shutdown.clone(), shutdown_flag.clone());
+            let (mq_factory, compiled_rules) = (mq_factory.clone(), compiled_rules.clone());
+            async move {
+                // A downloader that cannot be built fails the check like any other error: the
+                // loop marks the status Failed and schedules a retry. For a trigger this matters
+                // twice over, because wait_for_trigger has already consumed the request.
+                let mut downloader = Downloader::new(config.discogs_root.clone()).await.context("Failed to create downloader")?;
+                process_discogs_data(config, state, shutdown, shutdown_flag, force, &mut downloader, mq_factory, compiled_rules).await
+            }
+        }
+    };
+    let periodic = Duration::from_secs(config.periodic_check_days * 24 * 60 * 60);
+    periodic_check_loop(periodic, state, shutdown, shutdown_flag, trigger, check).await;
+
+    Ok(())
+}
+
+/// Run checks on the periodic schedule and on `/trigger`, retrying a failed check with backoff.
+///
+/// `run_check(force_reprocess)` runs one check. After a success the loop waits the full
+/// `periodic` interval; after a failure (`Ok(false)` or `Err`) it marks the status `Failed` and
+/// retries after the backoff from [`CheckSchedule`] (minutes, growing to hours), so a broker
+/// blip during a monthly check delays the dump by minutes rather than a whole interval. The
+/// retry repeats the failed request, including its `force_reprocess` flag, so a forced
+/// reprocess that failed before writing its fresh state marker is not quietly downgraded to a
+/// resume of the old, completed marker. A trigger still starts a check at once, retry pending
+/// or not, and its outcome resets or advances the backoff like any other check.
+///
+/// Returns when shutdown is requested.
+pub(crate) async fn periodic_check_loop<F, Fut>(
+    periodic: Duration,
+    state: Arc<RwLock<ExtractorState>>,
+    shutdown: Arc<tokio::sync::Notify>,
+    shutdown_flag: Arc<AtomicBool>,
+    trigger: Arc<tokio::sync::Mutex<Option<bool>>>,
+    mut run_check: F,
+) where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    let mut schedule = CheckSchedule::new(periodic);
+    // The force flag of the last failed check, repeated by its retry.
+    let mut retry_force = false;
+
     loop {
         // If a shutdown arrived during processing (or between iterations), stop before sleeping.
-        // The periodic select! below also has a shutdown arm for signals that arrive mid-sleep,
-        // but this poll catches signals delivered while process_discogs_data was running.
+        // The select! below also has a shutdown arm for signals that arrive mid-sleep, but this
+        // poll catches signals delivered while a check was running.
         if shutdown_flag.load(Ordering::SeqCst) {
             info!("🛑 Shutdown detected, exiting Discogs periodic check loop");
             break;
         }
 
         // Transition Completed → Waiting before sleeping so downstream observers
-        // (MusicBrainz extractor, admin dashboard tracker) can tell the difference
-        // between "just finished" and "on periodic schedule". Failed is preserved
-        // to keep the failure signal visible until the next attempt.
+        // (admin dashboard tracker) can tell the difference between "just finished" and
+        // "on periodic schedule". Failed is preserved to keep the failure signal visible
+        // (and /health unhealthy) until the next attempt.
         {
             let mut s = state.write().await;
             if s.extraction_status == ExtractionStatus::Completed {
@@ -866,75 +1076,63 @@ pub async fn run_extraction_loop(
             }
         }
 
-        let check_interval = Duration::from_secs(config.periodic_check_days * 24 * 60 * 60);
-        info!("⏰ Waiting {} days before next check...", config.periodic_check_days);
+        let wait = schedule.next_wait();
+        if schedule.consecutive_failures() == 0 {
+            info!("⏰ Waiting {} days before next check...", wait.as_secs() / (24 * 60 * 60));
+        } else {
+            warn!("🔁 Retrying the failed check in {} minutes (consecutive failures: {})", wait.as_secs() / 60, schedule.consecutive_failures());
+        }
 
-        tokio::select! {
-            _ = sleep(check_interval) => {
-                info!("🔄 Starting periodic check for new or updated Discogs files...");
-                let start = Instant::now();
-
-                let mut downloader = match Downloader::new(config.discogs_root.clone()).await {
-                    Ok(dl) => dl,
-                    Err(e) => {
-                        error!("❌ Failed to create downloader for periodic check: {}", e);
-                        // The run never starts, so nothing downstream would ever move the
-                        // status off Waiting. Record the failure so /health reports a
-                        // terminal, non-success state instead of a parked one that the
-                        // API's extraction tracker reads as success.
-                        reset_status_after_failed_check(&state).await;
-                        continue;
-                    }
-                };
-                match process_discogs_data(config.clone(), state.clone(), shutdown.clone(), shutdown_flag.clone(), false, &mut downloader, mq_factory.clone(), compiled_rules.clone()).await {
-                    Ok(true) => {
-                        info!("✅ Periodic check completed successfully in {:?}", start.elapsed());
-                    }
-                    Ok(false) => {
-                        error!("❌ Periodic check completed with errors");
-                    }
-                    Err(e) => {
-                        error!("❌ Periodic check failed: {}", e);
-                        // Backstop: an early `?` in process_discogs_data leaves status at Running.
-                        // Reset to Failed so /trigger recovery is not wedged for the whole
-                        // periodic sleep and /health reports the failed run.
-                        reset_status_after_failed_check(&state).await;
-                    }
+        let (label, force) = tokio::select! {
+            _ = sleep(wait) => {
+                if schedule.consecutive_failures() == 0 {
+                    info!("🔄 Starting periodic check for new or updated Discogs files...");
+                    ("Periodic check", false)
+                } else {
+                    info!("🔄 Retrying failed Discogs check (force_reprocess={})...", retry_force);
+                    ("Retried check", retry_force)
                 }
             }
-            trigger_force_reprocess = wait_for_trigger(&trigger) => {
-                info!("🔄 Extraction triggered via API (force_reprocess={})...", trigger_force_reprocess);
-                let start = Instant::now();
-                let mut downloader = match Downloader::new(config.discogs_root.clone()).await {
-                    Ok(dl) => dl,
-                    Err(e) => {
-                        error!("❌ Failed to create downloader for triggered extraction: {}", e);
-                        // wait_for_trigger already CONSUMED the trigger flag, so this run is
-                        // lost. Without a status write the extractor stays parked at Waiting
-                        // forever and the API's extraction tracker records the phantom run as
-                        // finished — with the PREVIOUS run's record counts, which makes the
-                        // false success look entirely convincing.
-                        reset_status_after_failed_check(&state).await;
-                        continue;
-                    }
-                };
-                match process_discogs_data(config.clone(), state.clone(), shutdown.clone(), shutdown_flag.clone(), trigger_force_reprocess, &mut downloader, mq_factory.clone(), compiled_rules.clone()).await {
-                    Ok(true) => info!("✅ Triggered extraction completed successfully in {:?}", start.elapsed()),
-                    Ok(false) => error!("❌ Triggered extraction completed with errors"),
-                    Err(e) => {
-                        error!("❌ Triggered extraction failed: {}", e);
-                        reset_status_after_failed_check(&state).await;
-                    }
-                }
+            force = wait_for_trigger(&trigger) => {
+                info!("🔄 Extraction triggered via API (force_reprocess={})...", force);
+                ("Triggered extraction", force)
             }
             _ = shutdown.notified() => {
                 info!("🛑 Shutdown requested, stopping periodic checks");
                 break;
             }
-        }
-    }
+        };
 
-    Ok(())
+        let start = Instant::now();
+        let succeeded = match run_check(force).await {
+            Ok(true) => {
+                info!("✅ {} completed successfully in {:?}", label, start.elapsed());
+                true
+            }
+            Ok(false) if shutdown_flag.load(Ordering::SeqCst) => {
+                // Interrupted by shutdown, not failed; the top of the loop exits.
+                continue;
+            }
+            Ok(false) => {
+                error!("❌ {} completed with errors", label);
+                // process_discogs_data records Failed on its own tail; repeat it so every
+                // failed check leaves the same status whatever path it took.
+                reset_status_after_failed_check(&state).await;
+                false
+            }
+            Err(e) => {
+                error!("❌ {} failed: {:#}", label, e);
+                // Backstop: an early `?` in process_discogs_data leaves status at Running, and a
+                // check that never started (no downloader) leaves it at Waiting, which the API's
+                // extraction tracker reads as success. Record Failed so /trigger is not wedged,
+                // /health reports the failed run, and the retry is scheduled.
+                reset_status_after_failed_check(&state).await;
+                false
+            }
+        };
+        schedule.record(succeeded);
+        retry_force = !succeeded && force;
+    }
 }
 
 #[cfg(test)]

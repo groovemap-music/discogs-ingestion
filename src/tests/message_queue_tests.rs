@@ -7,6 +7,7 @@ fn test_exchange_names_default_prefix() {
         channel: Arc::new(RwLock::new(None)),
         reconnect_mutex: tokio::sync::Mutex::new(()),
         url: String::new(),
+        target: BrokerTarget::from_url("amqp://localhost:5672").unwrap(),
         max_retries: 1,
         exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
         pacer: None,
@@ -24,13 +25,14 @@ fn test_exchange_names_custom_prefix() {
         channel: Arc::new(RwLock::new(None)),
         reconnect_mutex: tokio::sync::Mutex::new(()),
         url: String::new(),
+        target: BrokerTarget::from_url("amqp://localhost:5672").unwrap(),
         max_retries: 1,
-        exchange_prefix: "groovemap-musicbrainz".to_string(),
+        exchange_prefix: "groovemap-test".to_string(),
         pacer: None,
     };
-    assert_eq!(mq.exchange_name(DataType::Artists), "groovemap-musicbrainz-artists");
-    assert_eq!(mq.exchange_name(DataType::Labels), "groovemap-musicbrainz-labels");
-    assert_eq!(mq.exchange_name(DataType::Releases), "groovemap-musicbrainz-releases");
+    assert_eq!(mq.exchange_name(DataType::Artists), "groovemap-test-artists");
+    assert_eq!(mq.exchange_name(DataType::Labels), "groovemap-test-labels");
+    assert_eq!(mq.exchange_name(DataType::Releases), "groovemap-test-releases");
 }
 
 #[test]
@@ -132,8 +134,13 @@ fn test_message_serialization_data() {
 
 #[test]
 fn test_message_serialization_file_complete() {
-    let file_complete_msg =
-        FileCompleteMessage { data_type: "artists".to_string(), timestamp: chrono::Utc::now(), total_processed: 100, file: "test.xml".to_string() };
+    let file_complete_msg = FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_processed: 100,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     let message = Message::FileComplete(file_complete_msg.clone());
     let serialized = serde_json::to_vec(&message).unwrap();
@@ -185,6 +192,7 @@ fn test_extraction_complete_message_roundtrip() {
         timestamp: chrono::Utc::now(),
         started_at: chrono::Utc::now(),
         record_counts: record_counts.clone(),
+        skipped_line_counts: std::collections::HashMap::new(),
     };
 
     let message = Message::ExtractionComplete(msg);
@@ -228,6 +236,7 @@ fn test_file_complete_message_serialization_format() {
         timestamp: chrono::Utc::now(),
         total_processed: 42,
         file: "discogs_20250101_artists.xml.gz".to_string(),
+        skipped_lines: 0,
     };
 
     let message = Message::FileComplete(file_complete_msg);
@@ -279,6 +288,7 @@ async fn test_get_channel_with_no_channel_triggers_reconnect() {
         channel: Arc::new(RwLock::new(None)),
         reconnect_mutex: tokio::sync::Mutex::new(()),
         url: "amqp://localhost:59999".to_string(),
+        target: BrokerTarget::from_url("amqp://localhost:5672").unwrap(),
         max_retries: 1,
         exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
         pacer: None,
@@ -300,6 +310,7 @@ async fn test_close_with_no_channel_or_connection_is_ok() {
         channel: Arc::new(RwLock::new(None)),
         reconnect_mutex: tokio::sync::Mutex::new(()),
         url: String::new(),
+        target: BrokerTarget::from_url("amqp://localhost:5672").unwrap(),
         max_retries: 1,
         exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
         pacer: None,
@@ -471,6 +482,7 @@ async fn test_pace_sleeps_so_total_rate_holds() {
         channel: Arc::new(RwLock::new(None)),
         reconnect_mutex: tokio::sync::Mutex::new(()),
         url: String::new(),
+        target: BrokerTarget::from_url("amqp://localhost:5672").unwrap(),
         max_retries: 1,
         exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
         pacer: Some(Arc::new(Mutex::new(TokenBucket::new(1500.0, Instant::now())))),
@@ -567,6 +579,7 @@ async fn test_two_queues_sharing_a_pacer_hold_one_total_rate() {
         channel: Arc::new(RwLock::new(None)),
         reconnect_mutex: tokio::sync::Mutex::new(()),
         url: String::new(),
+        target: BrokerTarget::from_url("amqp://localhost:5672").unwrap(),
         max_retries: 1,
         exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
         pacer,
@@ -583,4 +596,87 @@ async fn test_two_queues_sharing_a_pacer_hold_one_total_rate() {
     // not the 1 s two independent buckets would take.
     let secs = started.elapsed().as_secs_f64();
     assert!((1.95..=2.05).contains(&secs), "two instances took {secs}s for 3150 records");
+}
+
+/// A `tracing` writer that collects every formatted event, so a test can read the log line an
+/// operator would see.
+#[derive(Clone, Default)]
+struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+#[test]
+fn test_broker_target_names_host_port_vhost_and_user_but_not_the_password() {
+    let target = BrokerTarget::from_url("amqp://groovemap:s3cr3t-pass@rabbit.internal:5673/groove%2Fmap").unwrap();
+    assert_eq!(target, BrokerTarget { host: "rabbit.internal".into(), port: 5673, vhost: "groove/map".into(), user: "groovemap".into() });
+    let described = target.describe();
+    assert!(described.contains("rabbit.internal:5673") && described.contains("groove/map") && described.contains("groovemap"), "{described}");
+    assert!(!described.contains("s3cr3t-pass") && !described.contains("amqp://"), "{described}");
+}
+
+#[test]
+fn test_broker_target_defaults_port_vhost_and_user() {
+    let target = BrokerTarget::from_url("amqp://rabbit/").unwrap();
+    assert_eq!((target.port, target.vhost.as_str(), target.user.as_str()), (5672, "/", "guest"));
+    assert_eq!(BrokerTarget::from_url("amqps://rabbit").unwrap().port, 5671);
+}
+
+#[test]
+fn test_handshake_close_is_reported_as_an_authentication_refusal() {
+    let target = BrokerTarget::from_url("amqp://groovemap:s3cr3t-pass@rabbit:5672/vh").unwrap();
+    let closed = lapin::Error::from(lapin::ErrorKind::IOError(std::sync::Arc::new(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))));
+    let text = format!("{:#}", target.connect_error(closed));
+    assert!(text.contains("authentication refused for user 'groovemap'"), "{text}");
+    assert!(text.contains("rabbit:5672") && text.contains("vhost 'vh'"), "{text}");
+    assert!(!text.contains("s3cr3t-pass"), "{text}");
+}
+
+#[test]
+fn test_refused_tcp_connection_is_not_called_an_authentication_refusal() {
+    let target = BrokerTarget::from_url("amqp://groovemap:s3cr3t-pass@rabbit:5672/").unwrap();
+    let refused = lapin::Error::from(lapin::ErrorKind::IOError(std::sync::Arc::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))));
+    let text = format!("{:#}", target.connect_error(refused));
+    assert!(text.contains("Failed to establish AMQP connection to rabbit:5672, vhost '/', user 'groovemap'"), "{text}");
+    assert!(!text.contains("authentication refused") && !text.contains("s3cr3t-pass"), "{text}");
+}
+
+/// A refused connection is logged with its target and its cause, and never the password.
+#[tokio::test(start_paused = true)]
+async fn test_refused_amqp_connection_logs_target_and_cause_without_the_password() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let url = format!("amqp://groovemap:s3cr3t-pass@127.0.0.1:{port}/");
+    let err = match MessageQueue::new(&url, 2, "groovemap-discogs").await {
+        Ok(_) => panic!("nothing listens on port {port}"),
+        Err(err) => err,
+    };
+
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("Failed to connect to AMQP (attempt 1/2)"), "{text}");
+    assert!(text.contains(&format!("127.0.0.1:{port}")) && text.contains("vhost '/'") && text.contains("user 'groovemap'"), "{text}");
+    assert!(text.to_lowercase().contains("refused"), "the cause is logged: {text}");
+    assert!(!text.contains("s3cr3t-pass") && !text.contains("amqp://"), "{text}");
+    let returned = format!("{err:#}");
+    assert!(!returned.contains("s3cr3t-pass") && returned.contains("user 'groovemap'"), "{returned}");
 }

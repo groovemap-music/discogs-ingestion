@@ -1,11 +1,11 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::Utc;
-use extractor::config::ExtractorConfig;
-use extractor::discogs::local_manifest::LocalManifestSource;
-use extractor::extractor::{ExtractorState, MessageQueueFactory, process_discogs_data};
-use extractor::message_queue::MessagePublisher;
-use extractor::types::{DataMessage, DataType, ExtractionCompleteMessage, FileCompleteMessage, Message};
+use discogs_ingestion::config::ExtractorConfig;
+use discogs_ingestion::discogs::local_manifest::LocalManifestSource;
+use discogs_ingestion::extractor::{ExtractorState, MessageQueueFactory, process_discogs_data};
+use discogs_ingestion::message_queue::MessagePublisher;
+use discogs_ingestion::types::{DataMessage, DataType, ExtractionCompleteMessage, FileCompleteMessage, Message};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -13,6 +13,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio::sync::RwLock;
+
+#[path = "support/wire_keys.rs"]
+mod wire_keys;
 
 const CONTRACT_ROOT: &str = "contracts/extractor-smoke/v1";
 
@@ -37,8 +40,12 @@ impl CapturingPublisher {
         self.completions.lock().unwrap().clone()
     }
 
+    /// The published events, each checked first as bytes: parsing into a `Value` would hide a
+    /// repeated key, which a strict consumer rejects.
     fn events(&self) -> Vec<Value> {
-        self.payloads.lock().unwrap().iter().map(|payload| serde_json::from_slice(payload).unwrap()).collect()
+        let payloads = self.payloads.lock().unwrap();
+        payloads.iter().for_each(|payload| wire_keys::assert_clean_wire_keys(payload));
+        payloads.iter().map(|payload| serde_json::from_slice(payload).unwrap()).collect()
     }
 }
 
@@ -62,12 +69,13 @@ impl MessagePublisher for CapturingPublisher {
         Ok(())
     }
 
-    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64) -> Result<()> {
+    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()> {
         self.push(&Message::FileComplete(FileCompleteMessage {
             data_type: data_type.to_string(),
             timestamp: Utc::now(),
             total_processed,
             file: file_name.to_string(),
+            skipped_lines,
         }))
     }
 
@@ -76,6 +84,7 @@ impl MessagePublisher for CapturingPublisher {
         version: &str,
         started_at: chrono::DateTime<Utc>,
         record_counts: HashMap<String, u64>,
+        skipped_line_counts: HashMap<String, u64>,
         data_types: &[DataType],
     ) -> Result<()> {
         self.completions.lock().unwrap().push((version.to_string(), data_types.to_vec()));
@@ -84,6 +93,7 @@ impl MessagePublisher for CapturingPublisher {
             timestamp: Utc::now(),
             started_at,
             record_counts,
+            skipped_line_counts,
         }))
     }
 
@@ -132,6 +142,8 @@ fn test_config(root: &Path) -> ExtractorConfig {
         discogs_root: root.to_path_buf(),
         periodic_check_days: 1,
         health_port: 0,
+        health_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        trigger_token: None,
         max_workers: 1,
         batch_size: 100,
         queue_size: 100,
@@ -139,7 +151,32 @@ fn test_config(root: &Path) -> ExtractorConfig {
         state_save_interval: 1000,
         data_quality_rules: None,
         discogs_exchange_prefix: "groovemap-discogs".to_string(),
+        max_malformed_records: 0,
+        keep_versions: 2,
     }
+}
+
+/// Run a manifest's input through the production path, as `--local-manifest` does.
+async fn run_production(manifest_path: &Path, manifest: &Value, data_dir: &Path) -> (Arc<RwLock<ExtractorState>>, Arc<CapturingPublisher>) {
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let publisher = Arc::new(CapturingPublisher::default());
+    let factory = Arc::new(CapturingFactory { publisher: publisher.clone() });
+    let mut source = LocalManifestSource::from_manifest(manifest_path, data_dir.to_path_buf()).await.unwrap();
+    let succeeded = process_discogs_data(
+        Arc::new(test_config(data_dir)),
+        state.clone(),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        false,
+        &mut source,
+        factory,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(succeeded);
+    assert!(data_dir.join(manifest["input"]["path"].as_str().unwrap()).is_file());
+    (state, publisher)
 }
 
 /// Everything one local-manifest run produced, in publication order.
@@ -178,24 +215,7 @@ async fn run_manifest(manifest_name: &str, data_type: DataType, data_dir: &Path)
     assert_eq!(sha256(&input_path), manifest["input"]["sha256"]);
     assert_eq!(sha256(&schema_path), manifest["catalog_event_contract"]["schema_sha256"]);
 
-    let state = Arc::new(RwLock::new(ExtractorState::default()));
-    let publisher = Arc::new(CapturingPublisher::default());
-    let factory = Arc::new(CapturingFactory { publisher: publisher.clone() });
-    let mut source = LocalManifestSource::from_manifest(&manifest_path, data_dir.to_path_buf()).await.unwrap();
-    let succeeded = process_discogs_data(
-        Arc::new(test_config(data_dir)),
-        state.clone(),
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        false,
-        &mut source,
-        factory,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(succeeded);
-    assert!(data_dir.join(manifest["input"]["path"].as_str().unwrap()).is_file());
+    let (state, publisher) = run_production(&manifest_path, &manifest, data_dir).await;
 
     let progress = {
         let state = state.read().await;
@@ -306,4 +326,34 @@ async fn rerunning_a_processed_manifest_in_the_shared_directory_is_skipped() {
     assert!(succeeded);
     assert!(publisher.events().is_empty(), "an already processed file must not be republished");
     assert!(publisher.completions().is_empty());
+}
+
+/// Set to rewrite the pinned event streams; see [`bless_the_pinned_event_streams`].
+const BLESS_ENV: &str = "DISCOGS_SMOKE_BLESS";
+
+/// Rewrites each manifest's expected event stream from what the production path publishes now,
+/// normalized as the contract's semantic normalizer says, one key-sorted JSON object per line.
+/// `just smoke-fixtures` runs it and then `scripts/refresh_smoke_manifests.py`, which pins the
+/// new digests and counts in the manifests. Review the diff: it is the event contract changing.
+#[tokio::test]
+#[ignore = "rewrites the pinned streams; run it with `just smoke-fixtures`"]
+async fn bless_the_pinned_event_streams() {
+    // A bless accepts whatever the code emits, so it only ever runs by hand: CI and `just check`
+    // compare the pinned streams and never rewrite them.
+    assert!(std::env::var_os("CI").is_none(), "refusing to rewrite the pinned streams in CI");
+    assert!(std::env::var_os(BLESS_ENV).is_some(), "set {BLESS_ENV}=1 to rewrite the pinned streams (or run `just smoke-fixtures`)");
+    let contract_root = Path::new(env!("CARGO_MANIFEST_DIR")).join(CONTRACT_ROOT);
+    for manifest_name in ["manifest-artists.json", "manifest-labels.json", "manifest-masters.json", "manifest.json"] {
+        let manifest_path = contract_root.join(manifest_name);
+        let manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        let data_dir = TempDir::new().unwrap();
+        let (_, publisher) = run_production(&manifest_path, &manifest, data_dir.path()).await;
+
+        // The single-file stream ends before the run-level extraction_complete.
+        let mut events = publisher.events();
+        assert_eq!(events.pop().map(|event| event["type"].clone()), Some(Value::from("extraction_complete")));
+        normalize_dynamic_fields(&mut events, &manifest);
+        let stream: String = events.iter().map(|event| format!("{}\n", serde_json::to_string(event).unwrap())).collect();
+        std::fs::write(contract_root.join(manifest["expected_event_stream"]["path"].as_str().unwrap()), stream).unwrap();
+    }
 }

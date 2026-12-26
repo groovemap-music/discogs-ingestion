@@ -1,4 +1,4 @@
-//! Mechanical contract for downloader behavior shared with MusicBrainz ingestion.
+//! Mechanical contract for the downloader reliability behavior (see docs/downloader-reliability-contract.md).
 
 use super::*;
 use std::sync::Arc;
@@ -51,6 +51,16 @@ fn listing_html() -> (&'static str, &'static str) {
         <a href="?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt">checksum</a>
         "#,
     )
+}
+
+/// A published CHECKSUM with a (deliberately wrong) entry for every data file of the version:
+/// the downloader refuses to start unless all four are covered, and none of these hashes
+/// matches what the contract tests serve.
+fn published_checksums_for_every_data_file() -> String {
+    ["artists", "labels", "masters", "releases"]
+        .iter()
+        .map(|file_type| format!("{}  discogs_20260101_{file_type}.xml.gz\n", "0".repeat(64)))
+        .collect()
 }
 
 #[tokio::test]
@@ -151,7 +161,7 @@ async fn terminal_error_names_file_and_http_root_cause() {
     let (index_html, year_html) = listing_html();
     let _index = server.mock("GET", "/").with_status(200).with_body(index_html).create_async().await;
     let _year = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_html).create_async().await;
-    let checksum_body = format!("{}  {TEST_FILENAME}\n", "0".repeat(64));
+    let checksum_body = published_checksums_for_every_data_file();
     let _checksum = server
         .mock("GET", "/?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt")
         .with_status(200)
@@ -181,7 +191,7 @@ async fn published_checksum_mismatch_deletes_untrusted_download() {
     let (index_html, year_html) = listing_html();
     let _index = server.mock("GET", "/").with_status(200).with_body(index_html).create_async().await;
     let _year = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_html).create_async().await;
-    let checksum_body = format!("{}  {TEST_FILENAME}\n", "0".repeat(64));
+    let checksum_body = published_checksums_for_every_data_file();
     let _checksum = server
         .mock("GET", "/?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt")
         .with_status(200)

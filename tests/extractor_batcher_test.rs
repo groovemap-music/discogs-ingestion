@@ -1,8 +1,8 @@
 //! Tests for message batching functionality
 
-use extractor::extractor::{BatcherConfig, ExtractorState, message_batcher};
-use extractor::state_marker::StateMarker;
-use extractor::types::{DataMessage, DataType};
+use discogs_ingestion::extractor::{BatcherConfig, ExtractorState, message_batcher};
+use discogs_ingestion::state_marker::StateMarker;
+use discogs_ingestion::types::{DataMessage, DataType};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;

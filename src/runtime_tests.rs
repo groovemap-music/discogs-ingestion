@@ -667,7 +667,7 @@ async fn test_lost_trigger_leaves_a_terminal_failed_status_not_waiting() {
 
 // ── initial-run outcome tests ──────────────────────────────
 
-/// Regression: a between-files shutdown makes `process_musicbrainz_data` return
+/// Regression: a between-files shutdown makes `process_discogs_data` return
 /// `Ok(false)`, indistinguishable from a real failure. The initial-run path used to promote that
 /// to `Err`, sending main into the 600s failure cooldown + `exit(1)` on a clean operator shutdown.
 /// `initial_run_outcome` must return `Ok(())` whenever a shutdown was requested, regardless of the
@@ -675,16 +675,16 @@ async fn test_lost_trigger_leaves_a_terminal_failed_status_not_waiting() {
 #[test]
 fn test_initial_run_outcome_shutdown_is_not_failure() {
     // Genuine failure, no shutdown → Err (main applies cooldown as intended).
-    assert!(initial_run_outcome(false, false, "MusicBrainz").is_err());
+    assert!(initial_run_outcome(false, false, "Discogs").is_err());
 
     // Shutdown with success == false (the between-files shutdown case) → Ok, NOT a failure.
-    assert!(initial_run_outcome(false, true, "MusicBrainz").is_ok());
+    assert!(initial_run_outcome(false, true, "Discogs").is_ok());
 
     // Shutdown with success == true → Ok.
-    assert!(initial_run_outcome(true, true, "MusicBrainz").is_ok());
+    assert!(initial_run_outcome(true, true, "Discogs").is_ok());
 
     // Clean success → Ok.
-    assert!(initial_run_outcome(true, false, "MusicBrainz").is_ok());
+    assert!(initial_run_outcome(true, false, "Discogs").is_ok());
 }
 
 /// The same helper governs the Discogs initial run: a shutdown there
@@ -903,4 +903,60 @@ async fn test_completed_transitions_to_waiting_in_loop() {
         }
     }
     assert_eq!(state.read().await.extraction_status, ExtractionStatus::Failed);
+}
+
+// ── CheckSchedule: retry a failed check with backoff ─────────────────
+
+const FIFTEEN_DAYS: Duration = Duration::from_secs(15 * 24 * 60 * 60);
+
+/// A successful check waits the full periodic interval.
+#[test]
+fn test_check_schedule_waits_full_interval_after_success() {
+    let mut schedule = CheckSchedule::new(FIFTEEN_DAYS);
+    assert_eq!(schedule.next_wait(), FIFTEEN_DAYS);
+    schedule.record(true);
+    assert_eq!(schedule.next_wait(), FIFTEEN_DAYS);
+    assert_eq!(schedule.consecutive_failures(), 0);
+}
+
+/// A failed check is retried after minutes, not after the 15-day interval, and the wait doubles
+/// with each consecutive failure up to a cap of hours.
+#[test]
+fn test_check_schedule_retries_failed_check_with_backoff() {
+    let mut schedule = CheckSchedule::new(FIFTEEN_DAYS);
+    let mut waits = Vec::new();
+    for _ in 0..9 {
+        schedule.record(false);
+        waits.push(schedule.next_wait().as_secs() / 60);
+    }
+    assert_eq!(waits, vec![5, 10, 20, 40, 80, 160, 320, 360, 360], "minutes before each retry");
+    assert_eq!(schedule.consecutive_failures(), 9);
+    assert_eq!(FAILED_CHECK_RETRY_INITIAL, Duration::from_secs(300));
+    assert_eq!(FAILED_CHECK_RETRY_MAX, Duration::from_secs(6 * 60 * 60));
+}
+
+/// A success after failures resets the backoff and returns to the periodic interval.
+#[test]
+fn test_check_schedule_success_resets_backoff() {
+    let mut schedule = CheckSchedule::new(FIFTEEN_DAYS);
+    for _ in 0..4 {
+        schedule.record(false);
+    }
+    schedule.record(true);
+    assert_eq!(schedule.consecutive_failures(), 0);
+    assert_eq!(schedule.next_wait(), FIFTEEN_DAYS);
+    schedule.record(false);
+    assert_eq!(schedule.next_wait(), FAILED_CHECK_RETRY_INITIAL, "a new failure starts the backoff over");
+}
+
+/// The retry wait never exceeds the periodic interval, and many failures cannot overflow it.
+#[test]
+fn test_check_schedule_retry_never_exceeds_interval() {
+    let short = Duration::from_secs(60 * 60);
+    let mut schedule = CheckSchedule::new(short);
+    for _ in 0..1000 {
+        schedule.record(false);
+        assert!(schedule.next_wait() <= short);
+    }
+    assert_eq!(schedule.next_wait(), short);
 }

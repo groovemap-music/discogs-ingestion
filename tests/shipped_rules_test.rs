@@ -9,10 +9,10 @@
 //! rules are retired, every remaining rule is proven below to fire, and each filter's repairs are
 //! counted in the quality report.
 
-use extractor::extractor::message_validator;
-use extractor::parser::XmlParser;
-use extractor::rules::{CompiledRulesConfig, FilterCondition, QualityReport, RuleCondition, RulesConfig};
-use extractor::types::{DataMessage, DataType};
+use discogs_ingestion::extractor::message_validator;
+use discogs_ingestion::parser::XmlParser;
+use discogs_ingestion::rules::{CompiledRulesConfig, FilterCondition, QualityReport, RuleCondition, RulesConfig};
+use discogs_ingestion::types::{DataMessage, DataType};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde_json::json;
@@ -182,7 +182,7 @@ async fn a_run_with_nothing_to_repair_still_reads_all_clear() {
 fn filtered_counts_merge_across_reports() {
     let mut a = QualityReport::new();
     let mut b = QualityReport::new();
-    let action = extractor::rules::FilterAction { field: "year".into(), removed_count: 2, removed_values: vec![], reason: "r".into() };
+    let action = discogs_ingestion::rules::FilterAction { field: "year".into(), removed_count: 2, removed_values: vec![], reason: "r".into() };
     a.record_filter_actions("masters", std::slice::from_ref(&action));
     b.record_filter_actions("masters", std::slice::from_ref(&action));
     a.merge(b);

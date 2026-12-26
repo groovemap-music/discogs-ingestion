@@ -73,9 +73,9 @@ fn test_filter_format() {
     // Test that the tracing filter is formatted correctly
     let rust_level = "info";
     let lapin_level = "warn";
-    let filter = format!("extractor={},lapin={}", rust_level, lapin_level);
+    let filter = format!("discogs_ingestion={},lapin={}", rust_level, lapin_level);
 
-    assert_eq!(filter, "extractor=info,lapin=warn");
+    assert_eq!(filter, "discogs_ingestion=info,lapin=warn");
 }
 
 #[test]

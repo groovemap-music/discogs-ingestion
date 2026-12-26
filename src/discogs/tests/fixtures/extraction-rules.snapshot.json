@@ -1,0 +1,247 @@
+{
+  "filters": {
+    "masters": [
+      {
+        "field": "genres.genre",
+        "reason": "Strip legacy numeric genre IDs from upstream data",
+        "remove_matching": "^\\d+$"
+      },
+      {
+        "field": "year",
+        "nullify_when": {
+          "above": 2027.0,
+          "below": 1860.0,
+          "type": "range"
+        },
+        "reason": "Treat sentinel and implausible years as unknown"
+      }
+    ],
+    "releases": [
+      {
+        "field": "genres.genre",
+        "reason": "Strip legacy numeric genre IDs from upstream data",
+        "remove_matching": "^\\d+$"
+      },
+      {
+        "field": "released",
+        "nullify_when": {
+          "above": 2027.0,
+          "below": 1860.0,
+          "type": "range"
+        },
+        "reason": "Treat sentinel and implausible release dates as unknown"
+      },
+      {
+        "field": "year",
+        "nullify_when": {
+          "above": 2027.0,
+          "below": 1860.0,
+          "type": "range"
+        },
+        "reason": "Treat sentinel and implausible years as unknown"
+      }
+    ]
+  },
+  "rules": {
+    "artists": [
+      {
+        "condition": {
+          "type": "required"
+        },
+        "description": "Artist has no name",
+        "field": "name",
+        "name": "empty-artist-name",
+        "severity": "error"
+      }
+    ],
+    "labels": [
+      {
+        "condition": {
+          "type": "required"
+        },
+        "description": "Label has no name",
+        "field": "name",
+        "name": "empty-label-name",
+        "severity": "error"
+      }
+    ],
+    "releases": [
+      {
+        "condition": {
+          "type": "required"
+        },
+        "description": "Release has no title",
+        "field": "title",
+        "name": "missing-title",
+        "severity": "error"
+      },
+      {
+        "condition": {
+          "type": "enum",
+          "values": [
+            "Blues",
+            "Brass & Military",
+            "Children's",
+            "Classical",
+            "Electronic",
+            "Folk, World, & Country",
+            "Funk / Soul",
+            "Hip Hop",
+            "Jazz",
+            "Latin",
+            "Non-Music",
+            "Pop",
+            "Reggae",
+            "Rock",
+            "Stage & Screen"
+          ]
+        },
+        "description": "Genre value is not in the known Discogs genre list",
+        "field": "genres.genre",
+        "name": "genre-not-recognized",
+        "severity": "warning"
+      },
+      {
+        "condition": {
+          "type": "enum",
+          "values": [
+            "4-Track Cartridge",
+            "8-Track Cartridge",
+            "Acetate",
+            "All Media",
+            "Betacam",
+            "Betacam SP",
+            "Betamax",
+            "Blu-ray",
+            "Blu-ray-R",
+            "Box Set",
+            "CD",
+            "CDV",
+            "CDr",
+            "CED",
+            "Cassette",
+            "Cylinder",
+            "DAT",
+            "DCC",
+            "DVD",
+            "DVD-Audio",
+            "DVDr",
+            "DualDisc",
+            "Edison Disc",
+            "Elcaset",
+            "File",
+            "Film Reel",
+            "Flexi-disc",
+            "Floppy Disk",
+            "HD DVD",
+            "HD DVD-R",
+            "Hybrid",
+            "Laserdisc",
+            "Lathe Cut",
+            "Memory Stick",
+            "Microcassette",
+            "MiniDisc",
+            "Minidisc",
+            "Pathé Disc",
+            "PlayTape",
+            "Reel-To-Reel",
+            "SACD",
+            "SVCD",
+            "Shellac",
+            "UMD",
+            "Ultra HD Blu-ray",
+            "VCD",
+            "VHD",
+            "VHS",
+            "Video 2000",
+            "Video8",
+            "Vinyl"
+          ]
+        },
+        "description": "Format value is not in the vendored Discogs media taxonomy (contracts/catalog-events/vocab/media-taxonomy.json). Refresh this enum by re-running the list of discogs.formats keys after re-vendoring the taxonomy; see docs/extraction-rules-guide.md.",
+        "field": "formats.format.@name",
+        "name": "format-not-recognized",
+        "severity": "warning"
+      },
+      {
+        "condition": {
+          "type": "enum",
+          "values": [
+            "ASIN",
+            "Barcode",
+            "ISRC",
+            "Label Code",
+            "Mastering SID Code",
+            "Matrix / Runout",
+            "Mould SID Code",
+            "Other",
+            "Pressing Plant ID",
+            "Price Code",
+            "Rights Society",
+            "SPARS Code"
+          ]
+        },
+        "description": "Identifier type is not in the vendored Discogs identifier vocabulary (contracts/catalog-events/vocab/identifier-types.json). The identifiers block maps it to `other` and records it under `unmapped.types`; this rule surfaces the same fact in the data-quality report. Refresh this enum by re-running the list of discogs.types keys after re-vendoring the vocabulary; see docs/extraction-rules-guide.md.",
+        "field": "identifiers.identifier.@type",
+        "name": "identifier-type-not-recognized",
+        "severity": "warning"
+      },
+      {
+        "condition": {
+          "type": "enum",
+          "values": [
+            "Copyright (c)",
+            "Designed At",
+            "Distributed By",
+            "Duplicated By",
+            "Edited At",
+            "Engineered At",
+            "Exported By",
+            "Funded By",
+            "Glass Mastered At",
+            "Lacquer Cut At",
+            "Licensed From",
+            "Licensed Through",
+            "Licensed To",
+            "Made By",
+            "Manufactured By",
+            "Manufactured For",
+            "Marketed By",
+            "Mastered At",
+            "Mixed At",
+            "Phonographic Copyright (p)",
+            "Plated At",
+            "Pressed By",
+            "Printed By",
+            "Produced At",
+            "Produced For",
+            "Published By",
+            "Record Company",
+            "Recorded At",
+            "Recorded By"
+          ]
+        },
+        "description": "Company role is not in the vendored Discogs company-role vocabulary (contracts/catalog-events/vocab/company-roles.json). The companies block maps it to `other` and records it under `unmapped.roles`; this rule surfaces the same fact in the data-quality report. Refresh this enum by re-running the list of discogs.roles keys after re-vendoring the vocabulary; see docs/extraction-rules-guide.md.",
+        "field": "companies.company.entity_type_name",
+        "name": "company-role-not-recognized",
+        "severity": "warning"
+      }
+    ]
+  },
+  "skip_records": {
+    "artists": [
+      {
+        "contains": "DO NOT USE",
+        "field": "profile",
+        "reason": "Upstream junk entry marked DO NOT USE"
+      }
+    ],
+    "labels": [
+      {
+        "contains": "DO NOT USE",
+        "field": "profile",
+        "reason": "Upstream junk entry marked DO NOT USE"
+      }
+    ]
+  }
+}

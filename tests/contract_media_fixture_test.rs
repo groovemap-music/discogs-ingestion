@@ -7,7 +7,7 @@
 //! `message_normalizer` attaches to every published release -- and demands the fixture's
 //! `media` match exactly, so the fixture and the mapper can never silently drift apart.
 
-use extractor::discogs::media::map_discogs_formats;
+use discogs_ingestion::discogs::media::map_discogs_formats;
 use serde_json::Value;
 
 const RELEASES_FIXTURE: &str = include_str!("../contracts/catalog-events/v1/fixtures/discogs-releases.data.json");

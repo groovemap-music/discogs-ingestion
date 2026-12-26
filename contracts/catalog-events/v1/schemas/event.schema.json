@@ -35,6 +35,13 @@
           },
           "type": "object"
         },
+        "skipped_line_counts": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
         "started_at": {
           "format": "date-time",
           "type": "string"
@@ -69,6 +76,10 @@
         "file": {
           "minLength": 1,
           "type": "string"
+        },
+        "skipped_lines": {
+          "minimum": 0,
+          "type": "integer"
         },
         "timestamp": {
           "format": "date-time",

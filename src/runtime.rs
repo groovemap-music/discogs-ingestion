@@ -1,7 +1,7 @@
-//! Provider-neutral runtime services shared by both ingestion paths.
+//! Provider-neutral runtime services for the ingestion loop.
 //!
-//! This module owns only mechanics that have identical semantics for Discogs and
-//! MusicBrainz. Provider acquisition, parsing, transformation, and orchestration
+//! This module owns only mechanics that have identical semantics for every provider.
+//! Provider acquisition, parsing, transformation, and orchestration
 //! must remain outside this boundary.
 
 use anyhow::{Context, Result};
@@ -62,6 +62,9 @@ pub struct ExtractorState {
     pub completed_files: HashSet<String>,
     pub active_connections: HashMap<DataType, String>,
     pub error_count: u64,
+    /// Malformed records dropped this run, per entity type. Reported on `/health` and
+    /// `/metrics`, so dropped records are visible without OpenTelemetry.
+    pub malformed_records: ExtractionProgress,
     pub extraction_status: ExtractionStatus,
 }
 
@@ -74,8 +77,10 @@ pub struct ExtractorState {
 /// - `Waiting` — set by the periodic loop right before sleeping; the dominant observable success
 ///   state between checks. Operator-facing health clients treat `waiting` as terminal success
 ///   equivalent to `completed`.
-/// - `Failed` — the last run failed; persists through the sleep window so operators can see it,
-///   and is overwritten to `Running` when the next attempt begins.
+/// - `Failed` — the last run failed; persists through the retry wait so operators can see it
+///   (`/health` answers `503` while it holds), and is overwritten to `Running` when the next
+///   attempt begins. The periodic loop retries a failed check with backoff (see
+///   [`CheckSchedule`]) rather than waiting the full periodic interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExtractionStatus {
     #[default]
@@ -135,7 +140,7 @@ pub async fn message_batcher(mut receiver: mpsc::Receiver<DataMessage>, sender: 
                     let mut marker = state_marker.lock().await;
                     marker.update_file_progress(&file_name, total_records, total_records, total_batches);
                     if let Err(e) = marker.save(&marker_path).await {
-                        warn!("⚠️ Failed to save state marker progress: {}", e);
+                        warn!("⚠️ Failed to save state marker progress: {:#}", e);
                     } else {
                         debug!("💾 Saved state marker progress: {} records, {} batches for {}", total_records, total_batches, file_name);
                     }
@@ -175,7 +180,7 @@ pub async fn message_batcher(mut receiver: mpsc::Receiver<DataMessage>, sender: 
         let mut marker = state_marker.lock().await;
         marker.update_file_progress(&file_name, total_records, total_records, total_batches);
         if let Err(e) = marker.save(&marker_path).await {
-            warn!("⚠️ Failed to save final state marker progress: {}", e);
+            warn!("⚠️ Failed to save final state marker progress: {:#}", e);
         }
     }
 
@@ -195,7 +200,7 @@ pub async fn message_publisher(
                 debug!("✅ Published batch to AMQP");
             }
             Err(e) => {
-                error!("❌ Failed to publish batch: {}", e);
+                error!("❌ Failed to publish batch: {:#}", e);
                 telemetry::record_error(telemetry::Stage::Publish);
                 let mut s = state.write().await;
                 s.error_count += 1;
@@ -267,17 +272,63 @@ pub(crate) async fn wait_for_trigger(trigger: &Arc<tokio::sync::Mutex<Option<boo
     }
 }
 
+/// First wait before retrying a failed periodic or API-triggered check.
+pub(crate) const FAILED_CHECK_RETRY_INITIAL: Duration = Duration::from_secs(5 * 60);
+
+/// Longest wait between retries of a failed check. The wait doubles from
+/// [`FAILED_CHECK_RETRY_INITIAL`] after each consecutive failure up to this cap.
+pub(crate) const FAILED_CHECK_RETRY_MAX: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// When the periodic loop runs its next check.
+///
+/// After a successful check the loop waits the full periodic interval (`PERIODIC_CHECK_DAYS`).
+/// After a failed one it retries with exponential backoff instead: 5 minutes, then 10, 20, ...
+/// up to 6 hours, and never longer than the periodic interval. A failed monthly check (a broker
+/// blip, a Discogs outage) would otherwise wait the whole interval, 15 days by default, before
+/// the dump is tried again.
+#[derive(Debug, Clone)]
+pub(crate) struct CheckSchedule {
+    periodic: Duration,
+    consecutive_failures: u32,
+}
+
+impl CheckSchedule {
+    pub(crate) fn new(periodic: Duration) -> Self {
+        Self { periodic, consecutive_failures: 0 }
+    }
+
+    /// Record the outcome of a check. A success resets the backoff.
+    pub(crate) fn record(&mut self, succeeded: bool) {
+        self.consecutive_failures = if succeeded { 0 } else { self.consecutive_failures.saturating_add(1) };
+    }
+
+    /// Failed checks since the last success.
+    pub(crate) fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    /// How long to wait before the next check.
+    pub(crate) fn next_wait(&self) -> Duration {
+        if self.consecutive_failures == 0 {
+            return self.periodic;
+        }
+        // 2^(failures-1), with the exponent clamped so the shift cannot overflow; the cap
+        // applies long before that.
+        let factor = 1u32 << (self.consecutive_failures - 1).min(16);
+        FAILED_CHECK_RETRY_INITIAL.saturating_mul(factor).min(FAILED_CHECK_RETRY_MAX).min(self.periodic)
+    }
+}
+
 /// Reset a stuck `Running` extraction status to `Failed` after a periodic or API-triggered
 /// check returns `Err`.
 ///
 /// `process_discogs_data` sets the status to `Running` up-front but only resets it on its
 /// fall-through tail; any early `?` error short-circuits before that reset, leaving the status at
-/// `Running`. The periodic loop swallows the `Err` and sleeps for
-/// `periodic_check_days`, so without this backstop the status stays `Running` for the entire sleep —
-/// wedging the manual `/trigger` recovery (health.rs returns 409 `already_running` before enqueuing
-/// the trigger) and misreporting `/health`. `Failed` is a terminal, non-`Running` state that the
-/// periodic loop preserves (it only rewrites `Completed` -> `Waiting`) until the next successful
-/// run.
+/// `Running`. The periodic loop logs the `Err` and waits for the retry, so without this backstop the
+/// status stays `Running` for the whole wait — wedging the manual `/trigger` recovery (health.rs
+/// returns 409 `already_running` before enqueuing the trigger) and misreporting `/health`. `Failed`
+/// is a terminal, non-`Running` state that the periodic loop preserves (it only rewrites
+/// `Completed` -> `Waiting`) until the next attempt starts.
 pub(crate) async fn reset_status_after_failed_check(state: &Arc<RwLock<ExtractorState>>) {
     let mut s = state.write().await;
     s.extraction_status = ExtractionStatus::Failed;
@@ -289,7 +340,7 @@ pub(crate) async fn reset_status_after_failed_check(state: &Arc<RwLock<Extractor
 /// processing code cannot await the `Notify` directly without stealing the signal from the loop's
 /// outer `select!`. The monitor parks on the `Notify` once (before any multi-hour work) and records
 /// the shutdown in a flag that processing code polls between files without side effects. Shared by
-/// both the Discogs and MusicBrainz loops.
+/// the Discogs loop.
 pub(crate) fn spawn_shutdown_flag_monitor(shutdown: Arc<tokio::sync::Notify>) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
     let flag_for_monitor = flag.clone();
@@ -309,7 +360,7 @@ pub(crate) fn spawn_shutdown_flag_monitor(shutdown: Arc<tokio::sync::Notify>) ->
 /// operator-requested SIGTERM would then be logged as a failure and hang ~10 min — long past Docker's
 /// stop grace period, so the container is SIGKILLed instead of stopping cleanly, and orchestrators
 /// that key on exit code may restart the service being stopped. A shutdown must therefore
-/// short-circuit to `Ok(())` BEFORE the failure check. Shared by the Discogs and MusicBrainz initial
+/// short-circuit to `Ok(())` BEFORE the failure check. Used by the Discogs initial
 /// runs.
 pub(crate) fn initial_run_outcome(success: bool, shutdown_requested: bool, source_label: &str) -> Result<()> {
     if shutdown_requested {

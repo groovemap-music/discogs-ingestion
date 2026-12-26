@@ -118,9 +118,113 @@ fn test_message_serialization() {
     assert_eq!(deserialized.sha256, "abc");
 }
 
+/// A normalized record holds its id as `data["id"]` too; the envelope writes it once.
+#[test]
+fn a_data_event_writes_the_record_id_once() {
+    let data = json!({"id": "123", "name": "Aphex Twin", "aliases": [{"id": "7", "name": "AFX"}]});
+    let message = Message::Data(DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data, dump_version: String::new(), raw_xml: None });
+
+    let wire = serde_json::to_string(&message).unwrap();
+    assert_eq!(wire, r#"{"type":"data","id":"123","sha256":"abc","aliases":[{"id":"7","name":"AFX"}],"name":"Aphex Twin"}"#);
+
+    // Read back, the id lands in the envelope only, and writing it again gives the same bytes.
+    let Message::Data(read) = serde_json::from_str::<Message>(&wire).unwrap() else { panic!("expected a data event") };
+    assert_eq!(read.id, "123");
+    assert_eq!(read.data, json!({"aliases": [{"id": "7", "name": "AFX"}], "name": "Aphex Twin"}));
+    assert_eq!(serde_json::to_string(&Message::Data(read)).unwrap(), wire);
+}
+
+/// `dump_version` is written once, beside `id` and `sha256`, and read back into the envelope.
+/// The hand-written serializer once dropped it silently: the field's serde attributes still read
+/// as though a derive wrote it.
+#[test]
+fn a_data_event_writes_its_dump_version_once() {
+    let data = json!({"id": "123", "name": "Aphex Twin", "dump_version": "19990101"});
+    let message =
+        Message::Data(DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data, dump_version: "20260101".to_string(), raw_xml: None });
+
+    let wire = serde_json::to_string(&message).unwrap();
+    assert_eq!(wire, r#"{"type":"data","id":"123","sha256":"abc","dump_version":"20260101","name":"Aphex Twin"}"#);
+
+    let Message::Data(read) = serde_json::from_str::<Message>(&wire).unwrap() else { panic!("expected a data event") };
+    assert_eq!(read.dump_version, "20260101", "the reader takes dump_version into the envelope");
+    assert_eq!(read.data, json!({"name": "Aphex Twin"}), "and leaves it out of the record");
+    assert_eq!(serde_json::to_string(&Message::Data(read)).unwrap(), wire);
+}
+
+/// An empty dump version is left off the wire, and an event published before the field existed
+/// reads back with it empty: the field is optional within v1.
+#[test]
+fn a_data_event_without_a_dump_version_omits_it() {
+    let message = Message::Data(DataMessage {
+        id: "1".to_string(),
+        sha256: "abc".to_string(),
+        data: json!({"name": "x"}),
+        dump_version: String::new(),
+        raw_xml: Some(b"<artist/>".to_vec()),
+    });
+    let wire = serde_json::to_string(&message).unwrap();
+    assert_eq!(wire, r#"{"type":"data","id":"1","sha256":"abc","name":"x"}"#, "no dump_version and no raw_xml");
+
+    let Message::Data(read) = serde_json::from_str::<Message>(&wire).unwrap() else { panic!("expected a data event") };
+    assert_eq!(read.dump_version, "");
+    assert_eq!(read.raw_xml, None);
+}
+
+/// The serde derive `DataMessage` had before its hand-written serializer, attribute for
+/// attribute. For a record without its own `id` (where the derive wrote `id` twice) the two must
+/// put the same keys and values on the wire, so the hand-written one dropped nothing.
+#[derive(serde::Serialize)]
+struct DerivedDataMessage {
+    id: String,
+    sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    dump_version: String,
+    #[serde(flatten)]
+    data: serde_json::Value,
+    #[serde(skip)]
+    raw_xml: Option<Vec<u8>>,
+}
+
+#[test]
+fn the_data_event_serializer_writes_what_the_derive_wrote() {
+    for dump_version in ["", "20260101"] {
+        for raw_xml in [None, Some(b"<label/>".to_vec())] {
+            let data = json!({"name": "Planet E", "sublabels": [{"id": 31405, "name": "I Ner Zon Sounds"}]});
+            let derived = DerivedDataMessage {
+                id: "1".to_string(),
+                sha256: "abc".to_string(),
+                dump_version: dump_version.to_string(),
+                data: data.clone(),
+                raw_xml: raw_xml.clone(),
+            };
+            let handwritten = DataMessage { id: "1".to_string(), sha256: "abc".to_string(), dump_version: dump_version.to_string(), data, raw_xml };
+            assert_eq!(
+                serde_json::to_value(&handwritten).unwrap(),
+                serde_json::to_value(&derived).unwrap(),
+                "dump_version {dump_version:?}, raw_xml {:?}",
+                derived.raw_xml
+            );
+        }
+    }
+}
+
+#[test]
+fn a_data_event_rejects_a_record_that_is_not_an_object() {
+    let message =
+        DataMessage { id: "1".to_string(), sha256: String::new(), data: json!(["not", "a", "record"]), dump_version: String::new(), raw_xml: None };
+    assert!(serde_json::to_string(&message).is_err());
+}
+
 #[test]
 fn test_file_complete_message() {
-    let msg = FileCompleteMessage { data_type: "artists".to_string(), timestamp: Utc::now(), total_processed: 1000, file: "test.xml".to_string() };
+    let msg = FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: Utc::now(),
+        total_processed: 1000,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     assert_eq!(msg.data_type, "artists");
     assert_eq!(msg.total_processed, 1000);
@@ -141,7 +245,13 @@ fn test_message_enum_data() {
 
 #[test]
 fn test_message_enum_file_complete() {
-    let file_msg = FileCompleteMessage { data_type: "labels".to_string(), timestamp: Utc::now(), total_processed: 500, file: "test.xml".to_string() };
+    let file_msg = FileCompleteMessage {
+        data_type: "labels".to_string(),
+        timestamp: Utc::now(),
+        total_processed: 500,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     let message = Message::FileComplete(file_msg);
     match message {
@@ -156,7 +266,13 @@ fn test_message_enum_extraction_complete() {
     record_counts.insert("artists".to_string(), 9957079);
     record_counts.insert("labels".to_string(), 2349729);
 
-    let msg = ExtractionCompleteMessage { version: "20260101".to_string(), timestamp: Utc::now(), started_at: Utc::now(), record_counts };
+    let msg = ExtractionCompleteMessage {
+        version: "20260101".to_string(),
+        timestamp: Utc::now(),
+        started_at: Utc::now(),
+        record_counts,
+        skipped_line_counts: std::collections::HashMap::new(),
+    };
 
     let message = Message::ExtractionComplete(msg);
     match message {
@@ -174,7 +290,13 @@ fn test_extraction_complete_serialization_format() {
     let mut record_counts = std::collections::HashMap::new();
     record_counts.insert("artists".to_string(), 100);
 
-    let msg = ExtractionCompleteMessage { version: "20260101".to_string(), timestamp: Utc::now(), started_at: Utc::now(), record_counts };
+    let msg = ExtractionCompleteMessage {
+        version: "20260101".to_string(),
+        timestamp: Utc::now(),
+        started_at: Utc::now(),
+        record_counts,
+        skipped_line_counts: std::collections::HashMap::new(),
+    };
 
     let message = Message::ExtractionComplete(msg);
     let json_str = serde_json::to_string(&message).unwrap();
@@ -226,4 +348,48 @@ fn test_calculate_content_hash_empty_value() {
 
     // Null and empty object should produce different hashes
     assert_ne!(null_hash, empty_obj_hash);
+}
+
+#[test]
+fn test_control_events_carry_the_contract_skipped_fields() {
+    use crate::generated::catalog_contract::{SKIPPED_LINE_COUNTS_FIELD, SKIPPED_LINES_FIELD};
+
+    let file = Message::FileComplete(FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: Utc::now(),
+        total_processed: 9,
+        file: "discogs_20260101_artists.xml.gz".to_string(),
+        skipped_lines: 1,
+    });
+    let value = serde_json::to_value(&file).unwrap();
+    assert_eq!(value[SKIPPED_LINES_FIELD], 1);
+
+    let completion = Message::ExtractionComplete(ExtractionCompleteMessage {
+        version: "20260101".to_string(),
+        timestamp: Utc::now(),
+        started_at: Utc::now(),
+        record_counts: [("artists".to_string(), 9)].into(),
+        skipped_line_counts: [("artists".to_string(), 1)].into(),
+    });
+    let value = serde_json::to_value(&completion).unwrap();
+    assert_eq!(value[SKIPPED_LINE_COUNTS_FIELD]["artists"], 1);
+}
+
+#[test]
+fn test_control_events_without_skipped_fields_still_deserialize() {
+    // A message published before the fields existed has neither; it must still load.
+    let file: Message = serde_json::from_str(
+        r#"{"type":"file_complete","data_type":"artists","timestamp":"2000-01-01T00:00:00Z","total_processed":1,"file":"a.xml.gz"}"#,
+    )
+    .unwrap();
+    assert!(matches!(file, Message::FileComplete(FileCompleteMessage { skipped_lines: 0, .. })));
+
+    let completion: Message = serde_json::from_str(
+        r#"{"type":"extraction_complete","version":"v","timestamp":"2000-01-01T00:00:00Z","started_at":"2000-01-01T00:00:00Z","record_counts":{"artists":1}}"#,
+    )
+    .unwrap();
+    match completion {
+        Message::ExtractionComplete(m) => assert!(m.skipped_line_counts.is_empty()),
+        other => panic!("expected extraction_complete, got {other:?}"),
+    }
 }

@@ -66,7 +66,7 @@ fn test_extract_data_type_checksum_file() {
 }
 
 fn compile_test_rules(yaml: &str) -> Arc<CompiledRulesConfig> {
-    let config: RulesConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(yaml).unwrap();
     Arc::new(CompiledRulesConfig::compile(config).unwrap())
 }
 
@@ -496,7 +496,8 @@ async fn run_completion_broadcast(files: &[&str], send: std::result::Result<(), 
     let slot: Arc<std::sync::Mutex<Option<StateMarker>>> = Arc::default();
     let listed: Vec<crate::types::S3FileInfo> = names.iter().map(|name| crate::types::S3FileInfo { name: name.clone(), size: 1 }).collect();
     let mut source = downloader::MockDataSource::new();
-    source.expect_list_s3_files().returning(move || Ok(listed.clone()));
+    source.expect_declared_record_count().returning(|_| None);
+    source.expect_list_dump_files().returning(move || Ok(listed.clone()));
     source.expect_get_latest_monthly_files().returning(|files| Ok(files.to_vec()));
     let slot_set = slot.clone();
     source.expect_set_state_marker().returning(move |state_marker, _path| {
@@ -509,9 +510,9 @@ async fn run_completion_broadcast(files: &[&str], send: std::result::Result<(), 
     let mut publisher = crate::message_queue::MockMessagePublisher::new();
     publisher
         .expect_send_extraction_complete()
-        .withf(move |_version, _started_at, _counts, data_types| data_types == expected.as_slice())
+        .withf(move |_version, _started_at, _counts, _skipped, data_types| data_types == expected.as_slice())
         .times(1)
-        .returning(move |_, _, _, _| send.map_err(anyhow::Error::msg));
+        .returning(move |_, _, _, _, _| send.map_err(anyhow::Error::msg));
     publisher.expect_close().returning(|| Ok(()));
     let publisher: Arc<dyn crate::message_queue::MessagePublisher> = Arc::new(publisher);
 
@@ -566,4 +567,325 @@ async fn full_run_still_broadcasts_to_all_four_types() {
     let all = [ARTISTS_FILE, LABELS_FILE, MASTERS_FILE, RELEASES_FILE];
     let success = run_completion_broadcast(&all, Ok(()), DataType::discogs()).await.unwrap();
     assert!(success);
+}
+
+// ── Published CHECKSUM is a hard gate on the real downloader ─────────────────
+//
+// Replays the 2026-12-14 ship-readiness finding: Discogs serves a bad artists body (an HTML
+// error page with HTTP 200) and a truncated labels gzip, while the published CHECKSUM is
+// missing, unreadable, or has no line for those files. The run used to verify nothing, parse
+// zero artists and half the labels, and end with `extraction_complete`, which tells consumers
+// to purge every artist. It must instead fail before any data file is fetched or parsed.
+
+/// How the CHECKSUM file is served in a scenario.
+enum PublishedChecksum {
+    /// HTTP 404.
+    NotFound,
+    /// HTTP 200 with a body that has no `sha256sum`-style line at all.
+    Unparseable,
+    /// HTTP 200 with lines for masters and releases only.
+    MissingEntries,
+    /// The version lists no CHECKSUM file; a fifth unrelated file completes the set.
+    NotListed,
+}
+
+fn gzip_bytes(content: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(content).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// Run the real `process_discogs_data` with the real `Downloader` against a mocked Discogs
+/// listing, and check the run fails before downloading, parsing, or publishing anything.
+async fn assert_run_refuses_unverifiable_dump(checksum: PublishedChecksum, expected_error: &str) {
+    let mut server = mockito::Server::new_async().await;
+    let fifth_file = match checksum {
+        PublishedChecksum::NotListed => "discogs_20260101_README.txt",
+        _ => "discogs_20260101_CHECKSUM.txt",
+    };
+    let _index = server.mock("GET", "/").with_status(200).with_body(r#"<a href="?prefix=data%2F2026%2F">2026/</a>"#).create_async().await;
+    let year_html: String = [ARTISTS_FILE, LABELS_FILE, MASTERS_FILE, RELEASES_FILE, fifth_file]
+        .iter()
+        .map(|file| format!(r#"<a href="?download=data%2F2026%2F{file}">{file}</a>"#))
+        .collect();
+    let _year = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_html).create_async().await;
+
+    let artists_body = b"<html><head><title>502 Bad Gateway</title></head><body>upstream error, please retry</body></html>\n".to_vec();
+    let labels_xml: String = (1..=2000).map(|id| format!(r#"<label id="{id}"><name>Label {id}</name></label>"#)).collect();
+    let labels_full = gzip_bytes(format!("<labels>{labels_xml}</labels>").as_bytes());
+    let labels_body = labels_full[..labels_full.len() / 2].to_vec();
+    let masters_body = gzip_bytes(br#"<masters><master id="1"><title>M</title></master></masters>"#);
+    let releases_body = gzip_bytes(br#"<releases><release id="1"><title>R</title></release></releases>"#);
+
+    let mut data_mocks = Vec::new();
+    for (file, body) in [
+        (ARTISTS_FILE, &artists_body),
+        (LABELS_FILE, &labels_body),
+        (MASTERS_FILE, &masters_body),
+        (RELEASES_FILE, &releases_body),
+    ] {
+        let mock = server
+            .mock("GET", format!("/?download=data%2F2026%2F{file}").as_str())
+            .with_status(200)
+            .with_body(body.clone())
+            .expect(0)
+            .create_async()
+            .await;
+        data_mocks.push(mock);
+    }
+
+    let checksum_path = "/?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt";
+    let _checksum = match checksum {
+        PublishedChecksum::NotFound => Some(server.mock("GET", checksum_path).with_status(404).with_body("Not Found").create_async().await),
+        PublishedChecksum::Unparseable => Some(
+            server
+                .mock("GET", checksum_path)
+                .with_status(200)
+                .with_body("<html><body>Service unavailable</body></html>")
+                .create_async()
+                .await,
+        ),
+        PublishedChecksum::MissingEntries => {
+            let body = format!("{}  {MASTERS_FILE}\n{}  {RELEASES_FILE}\n", sha256_hex(&masters_body), sha256_hex(&releases_body));
+            Some(server.mock("GET", checksum_path).with_status(200).with_body(body).create_async().await)
+        }
+        PublishedChecksum::NotListed => None,
+    };
+
+    let discogs_root = tempfile::TempDir::new().unwrap();
+    let mut source = Downloader::new_with_base_url(discogs_root.path().to_path_buf(), format!("{}/", server.url())).await.unwrap();
+
+    // Nothing may reach consumers: no batch, no file_complete, and above all no
+    // extraction_complete (the signal that starts their stale-row purge).
+    let mut publisher = crate::message_queue::MockMessagePublisher::new();
+    publisher.expect_publish_batch().never();
+    publisher.expect_send_file_complete().never();
+    publisher.expect_send_extraction_complete().never();
+    publisher.expect_setup_exchange().returning(|_| Ok(()));
+    publisher.expect_close().returning(|| Ok(()));
+    let publisher: Arc<dyn crate::message_queue::MessagePublisher> = Arc::new(publisher);
+    let mut factory = crate::runtime::MockMessageQueueFactory::new();
+    factory.expect_create().returning(move |_, _| Ok(publisher.clone()));
+
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let config = Arc::new(ExtractorConfig { discogs_root: discogs_root.path().to_path_buf(), ..Default::default() });
+    let result = process_discogs_data(
+        config,
+        state.clone(),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+        false,
+        &mut source,
+        Arc::new(factory),
+        None,
+    )
+    .await;
+
+    let error = result.expect_err("an unverifiable dump must fail the run, not complete it");
+    let chain = format!("{error:#}");
+    assert!(chain.contains(expected_error), "error should say why the dump is unverifiable: {chain}");
+    assert_ne!(state.read().await.extraction_status, ExtractionStatus::Completed);
+    for mock in &data_mocks {
+        mock.assert_async().await;
+    }
+    for file in [ARTISTS_FILE, LABELS_FILE, MASTERS_FILE, RELEASES_FILE] {
+        assert!(!discogs_root.path().join(file).exists(), "{file} must not be downloaded without a published checksum");
+    }
+    if let Some(marker) = StateMarker::load(&StateMarker::file_path(discogs_root.path(), "20260101")).await.unwrap() {
+        assert_ne!(marker.summary.overall_status, PhaseStatus::Completed);
+        assert!(marker.processing_phase.progress_by_file.is_empty(), "no file may be marked processed");
+    }
+}
+
+#[tokio::test]
+async fn run_fails_before_parsing_when_published_checksum_is_not_found() {
+    assert_run_refuses_unverifiable_dump(PublishedChecksum::NotFound, "Failed to fetch or parse the published CHECKSUM file").await;
+}
+
+#[tokio::test]
+async fn run_fails_before_parsing_when_published_checksum_is_unparseable() {
+    assert_run_refuses_unverifiable_dump(PublishedChecksum::Unparseable, "Failed to fetch or parse the published CHECKSUM file").await;
+}
+
+#[tokio::test]
+async fn run_fails_before_parsing_when_published_checksum_lacks_a_data_file() {
+    assert_run_refuses_unverifiable_dump(
+        PublishedChecksum::MissingEntries,
+        "has no entry for discogs_20260101_artists.xml.gz, discogs_20260101_labels.xml.gz",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn run_fails_before_parsing_when_no_published_checksum_is_listed() {
+    assert_run_refuses_unverifiable_dump(PublishedChecksum::NotListed, "No published CHECKSUM file is listed").await;
+}
+
+// ── periodic_check_loop: a failed check is retried with backoff ──────
+
+/// One recorded call of the check closure: when it ran, its force flag, and the status the
+/// loop left before it.
+#[derive(Debug, Clone)]
+struct CheckCall {
+    at: tokio::time::Instant,
+    force: bool,
+    status_before: ExtractionStatus,
+}
+
+/// Run `periodic_check_loop` on paused time with a scripted sequence of check outcomes. The
+/// call after the last outcome requests shutdown, so the loop ends on its own.
+async fn drive_periodic_loop(periodic: Duration, outcomes: Vec<Result<bool>>, initial_trigger: Option<bool>) -> (Vec<CheckCall>, ExtractionStatus) {
+    let state = Arc::new(RwLock::new(ExtractorState { extraction_status: ExtractionStatus::Completed, ..Default::default() }));
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::new(tokio::sync::Mutex::new(initial_trigger));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::<CheckCall>::new()));
+    let outcomes = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(outcomes)));
+
+    let check = {
+        let (state, shutdown_flag, calls, outcomes) = (state.clone(), shutdown_flag.clone(), calls.clone(), outcomes.clone());
+        move |force: bool| {
+            let (state, shutdown_flag, calls, outcomes) = (state.clone(), shutdown_flag.clone(), calls.clone(), outcomes.clone());
+            async move {
+                let status_before = state.read().await.extraction_status;
+                calls.lock().unwrap().push(CheckCall { at: tokio::time::Instant::now(), force, status_before });
+                let next = outcomes.lock().unwrap().pop_front();
+                match next {
+                    Some(Ok(true)) => {
+                        // What process_discogs_data does on success.
+                        state.write().await.extraction_status = ExtractionStatus::Completed;
+                        Ok(true)
+                    }
+                    Some(other) => {
+                        // A failure path that left the status at Running (an early `?`).
+                        state.write().await.extraction_status = ExtractionStatus::Running;
+                        other
+                    }
+                    None => {
+                        shutdown_flag.store(true, Ordering::SeqCst);
+                        Ok(true)
+                    }
+                }
+            }
+        }
+    };
+
+    tokio::time::timeout(
+        Duration::from_secs(30 * 24 * 60 * 60),
+        periodic_check_loop(periodic, state.clone(), shutdown, shutdown_flag, trigger, check),
+    )
+    .await
+    .expect("the loop must end once shutdown is requested");
+    let calls = calls.lock().unwrap().clone();
+    let final_status = state.read().await.extraction_status;
+    (calls, final_status)
+}
+
+fn gaps(calls: &[CheckCall]) -> Vec<Duration> {
+    calls.windows(2).map(|w| w[1].at - w[0].at).collect()
+}
+
+/// The finding: a failed periodic check was logged and then the loop slept the whole periodic
+/// interval (15 days by default) before trying again. Now a failure (an `Err` or `Ok(false)`)
+/// is retried after 5 minutes, then 10, and a success returns to the periodic interval. While
+/// a retry is pending the status stays Failed, so /health reports it.
+#[tokio::test(start_paused = true)]
+async fn test_periodic_loop_retries_failed_check_with_backoff() {
+    // A short interval keeps the test fast: wait_for_trigger polls every 500ms of virtual time.
+    // The 15-day default is covered by the CheckSchedule tests in runtime.
+    let interval = Duration::from_secs(2 * 60 * 60);
+    let (calls, final_status) = drive_periodic_loop(interval, vec![Err(anyhow::anyhow!("broker connection reset")), Ok(false), Ok(true)], None).await;
+
+    assert_eq!(calls.len(), 4, "failed, retried and failed, retried and succeeded, then the next periodic check: {calls:?}");
+    let gaps = gaps(&calls);
+    let minute = Duration::from_secs(60);
+    // Paused time can add the 500ms trigger-poll granularity to a wait.
+    let close = |got: Duration, want: Duration| got >= want && got < want + minute;
+    assert!(close(gaps[0], 5 * minute), "first retry must come after ~5 minutes, not the periodic interval: {gaps:?}");
+    assert!(close(gaps[1], 10 * minute), "second retry backs off to ~10 minutes: {gaps:?}");
+    assert!(close(gaps[2], interval), "after a success the loop waits the full interval again: {gaps:?}");
+
+    assert_eq!(calls[0].status_before, ExtractionStatus::Waiting, "a successful run parks at Waiting");
+    assert_eq!(calls[1].status_before, ExtractionStatus::Failed, "an Err leaves Failed (not Running) through the retry wait");
+    assert_eq!(calls[2].status_before, ExtractionStatus::Failed, "Ok(false) leaves Failed through the retry wait");
+    assert_eq!(calls[3].status_before, ExtractionStatus::Waiting);
+    assert!(calls.iter().all(|c| !c.force), "periodic checks and their retries do not force a reprocess");
+    assert_eq!(final_status, ExtractionStatus::Waiting, "the recovered service is back on its periodic schedule");
+}
+
+/// A failed triggered check is retried too, and the retry repeats its force_reprocess flag,
+/// so a forced reprocess is not downgraded to a resume of the old marker.
+#[tokio::test(start_paused = true)]
+async fn test_periodic_loop_retries_failed_trigger_with_same_force_flag() {
+    let interval = Duration::from_secs(2 * 60 * 60);
+    let (calls, _) = drive_periodic_loop(interval, vec![Ok(false), Ok(true)], Some(true)).await;
+
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    let gaps = gaps(&calls);
+    assert!(gaps[0] >= Duration::from_secs(300) && gaps[0] < Duration::from_secs(360), "a failed trigger is retried after ~5 minutes: {gaps:?}");
+    assert!(calls[0].force && calls[1].force, "the retry repeats the trigger's force_reprocess: {calls:?}");
+    assert!(!calls[2].force, "after the forced run succeeds, periodic checks do not force: {calls:?}");
+}
+
+// ── End-of-run summary ───────────────────────────────────────────────────────
+
+#[derive(Clone, Default)]
+struct SummaryLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SummaryLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SummaryLog {
+    type Writer = SummaryLog;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn summary_logs(success: bool, shutdown: bool, failed: &[&str], finished: &[&str], records: u64) -> String {
+    let log = SummaryLog::default();
+    let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).with_ansi(false).with_writer(log.clone()).finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let failed: Vec<String> = failed.iter().map(|f| f.to_string()).collect();
+    let finished: HashSet<String> = finished.iter().map(|f| f.to_string()).collect();
+    log_run_summary(success, shutdown, &failed, &finished, records);
+    String::from_utf8(log.0.lock().unwrap().clone()).unwrap()
+}
+
+#[test]
+fn successful_run_logs_success_lines_with_real_file_names() {
+    let out = summary_logs(true, false, &[], &["b_labels.xml.gz", "a_artists.xml.gz"], 42);
+    assert!(out.contains("All processing complete! Finished files: a_artists.xml.gz, b_labels.xml.gz"), "{out}");
+    assert!(out.contains("42 total records extracted"), "{out}");
+    assert!(!out.contains("Run failed"), "{out}");
+}
+
+#[test]
+fn failed_run_never_logs_success_lines_and_logs_one_error_summary() {
+    let out = summary_logs(false, false, &["c_releases.xml.gz"], &[], 1);
+    assert!(!out.contains("All processing complete"), "{out}");
+    assert!(!out.contains("Final statistics"), "{out}");
+    assert!(out.contains("ERROR"), "{out}");
+    assert!(out.contains("failed files: c_releases.xml.gz; finished files: none; records extracted so far: 1"), "{out}");
+}
+
+#[test]
+fn interrupted_run_is_not_reported_as_complete_or_failed() {
+    let out = summary_logs(false, true, &[], &["a_artists.xml.gz"], 7);
+    assert!(!out.contains("All processing complete"), "{out}");
+    assert!(!out.contains("ERROR"), "{out}");
+    assert!(out.contains("interrupted"), "{out}");
 }

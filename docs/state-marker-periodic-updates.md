@@ -31,6 +31,10 @@ For the current file, a checkpoint updates:
 - `batches_sent`
 - `last_updated`
 
+When the file's parse finishes, the marker also records `malformed_records` and
+`first_malformed_positions` for it, whether or not the file completes (see
+[Malformed records](extraction.md#malformed-records)).
+
 Checkpoint write failures are logged as warnings and do not stop the data pipeline. The
 extractor also writes the marker at phase transitions and file completion; those
 orchestration writes may be required for the run to complete successfully.

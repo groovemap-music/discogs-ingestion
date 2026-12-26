@@ -11,6 +11,8 @@ fn test_default_config() {
     assert_eq!(config.progress_log_interval, 1000);
     assert_eq!(config.state_save_interval, 5000);
     assert_eq!(config.health_port, 8000);
+    assert_eq!(config.health_bind, std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    assert_eq!(config.trigger_token, None);
     assert_eq!(config.amqp_connection, "amqp://groovemap:groovemap@localhost:5672/%2F");
     assert_eq!(config.discogs_root, PathBuf::from("/discogs-data"));
 }
@@ -223,4 +225,53 @@ fn test_from_env_secret_file_with_whitespace() {
     unsafe {
         env::remove_var("RABBITMQ_PASSWORD_FILE");
     }
+}
+
+#[test]
+#[serial]
+fn test_max_malformed_records_from_env() {
+    // Default 0: a file fails on its first malformed record.
+    unsafe {
+        env::remove_var("DISCOGS_MAX_MALFORMED_RECORDS");
+    }
+    assert_eq!(ExtractorConfig::default().max_malformed_records, 0);
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_malformed_records, 0);
+
+    unsafe {
+        env::set_var("DISCOGS_MAX_MALFORMED_RECORDS", " 25 ");
+    }
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_malformed_records, 25);
+
+    // A typo falls back to the strictest limit, never to "unlimited".
+    unsafe {
+        env::set_var("DISCOGS_MAX_MALFORMED_RECORDS", "lots");
+    }
+    assert_eq!(ExtractorConfig::from_env().unwrap().max_malformed_records, 0);
+
+    unsafe {
+        env::remove_var("DISCOGS_MAX_MALFORMED_RECORDS");
+    }
+}
+
+#[test]
+fn test_parse_keep_versions() {
+    assert_eq!(parse_keep_versions(None).unwrap(), 2);
+    assert_eq!(parse_keep_versions(Some(" 3 ")).unwrap(), 3);
+    assert_eq!(parse_keep_versions(Some("1")).unwrap(), 1);
+    for bad in ["0", "-1", "", "two", "1.5"] {
+        let err = parse_keep_versions(Some(bad)).unwrap_err().to_string();
+        assert!(err.contains("DISCOGS_KEEP_VERSIONS"), "{bad}: {err}");
+    }
+}
+
+#[test]
+#[serial]
+fn test_keep_versions_from_env_is_validated() {
+    assert_eq!(ExtractorConfig::default().keep_versions, 2);
+    unsafe { env::set_var("DISCOGS_KEEP_VERSIONS", "0") };
+    assert!(ExtractorConfig::from_env().is_err());
+    unsafe { env::set_var("DISCOGS_KEEP_VERSIONS", "4") };
+    assert_eq!(ExtractorConfig::from_env().unwrap().keep_versions, 4);
+    unsafe { env::remove_var("DISCOGS_KEEP_VERSIONS") };
+    assert_eq!(ExtractorConfig::from_env().unwrap().keep_versions, 2);
 }

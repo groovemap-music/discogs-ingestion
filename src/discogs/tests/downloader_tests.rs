@@ -253,8 +253,12 @@ fn test_get_latest_monthly_files_no_complete_set() {
         S3FileInfo { name: "data/discogs_20241201_CHECKSUM.txt".to_string(), size: 100 },
     ];
 
-    let result = downloader.get_latest_monthly_files(&files).unwrap();
-    assert!(result.is_empty());
+    let err = downloader.get_latest_monthly_files(&files).unwrap_err().to_string();
+    assert!(err.contains("No complete Discogs dump set found"), "{err}");
+    assert!(err.contains("3 listing links parsed"), "{err}");
+    assert!(err.contains("newest version 20241201 has 3 of 5 files"), "{err}");
+    assert!(err.contains("matched: [artists, labels, CHECKSUM]"), "{err}");
+    assert!(err.contains("missing: [masters, releases]"), "{err}");
 }
 
 #[test]
@@ -358,9 +362,10 @@ fn test_get_latest_monthly_files_empty_input() {
     let temp_dir = TempDir::new().unwrap();
     let downloader = tokio::runtime::Runtime::new().unwrap().block_on(Downloader::new(temp_dir.path().to_path_buf())).unwrap();
 
+    // A listing that parsed to zero links means the scraper broke: always a failure.
     let files: Vec<S3FileInfo> = vec![];
-    let result = downloader.get_latest_monthly_files(&files).unwrap();
-    assert!(result.is_empty());
+    let err = downloader.get_latest_monthly_files(&files).unwrap_err().to_string();
+    assert!(err.contains("0 listing links parsed"), "{err}");
 }
 
 #[tokio::test]
@@ -391,6 +396,7 @@ async fn test_download_discogs_data_with_state_marker() {
         .to_string();
 
     let _year_mock = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(&year_page_html).create_async().await;
+    let _checksum_mock = mock_published_checksums(&mut server, fake_data_checksums_txt()).await;
 
     // Mock download endpoints for each file
     let file_types = ["artists", "labels", "masters", "releases"];
@@ -426,6 +432,30 @@ async fn test_download_discogs_data_with_state_marker() {
     assert_eq!(marker.download_phase.files_downloaded, 4);
     assert!(marker.download_phase.bytes_downloaded > 0);
     assert_eq!(marker.download_phase.status, crate::state_marker::PhaseStatus::Completed);
+}
+
+/// A `sha256sum`-style CHECKSUM body publishing, for each of the four 20260101 data files,
+/// the SHA-256 of `body_for(file_type)`. Every real run now requires a published entry for
+/// all four files, so tests that pre-seed local bytes publish those bytes' hashes.
+fn published_checksums_txt(body_for: impl Fn(&str) -> String) -> String {
+    ["artists", "labels", "masters", "releases"]
+        .iter()
+        .map(|file_type| {
+            let mut hasher = Sha256::new();
+            hasher.update(body_for(file_type).as_bytes());
+            format!("{}  discogs_20260101_{}.xml.gz\n", hex::encode(hasher.finalize()), file_type)
+        })
+        .collect()
+}
+
+/// Serve `body` as the 20260101 published CHECKSUM file.
+async fn mock_published_checksums(server: &mut mockito::ServerGuard, body: String) -> mockito::Mock {
+    server
+        .mock("GET", "/?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt")
+        .with_status(200)
+        .with_body(body)
+        .create_async()
+        .await
 }
 
 /// SHA-256 of the literal bodies the mockito download mocks below serve
@@ -649,6 +679,7 @@ async fn test_download_discogs_data_skips_already_downloaded() {
     </body></html>"#;
 
     let _year_mock = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_page_html).create_async().await;
+    let _checksum_mock = mock_published_checksums(&mut server, published_checksums_txt(|file_type| format!("existing {} data", file_type))).await;
 
     // Pre-create all 4 data files locally with known content and matching checksums
     let file_types = ["artists", "labels", "masters", "releases"];
@@ -686,7 +717,7 @@ async fn test_download_discogs_data_skips_already_downloaded() {
 }
 
 #[tokio::test]
-async fn test_list_s3_files_uses_cache() {
+async fn test_list_dump_files_uses_cache() {
     let temp_dir = TempDir::new().unwrap();
 
     let mut server = mockito::Server::new_async().await;
@@ -712,11 +743,11 @@ async fn test_list_s3_files_uses_cache() {
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
 
     // First call — fetches from server
-    let first_result = downloader.list_s3_files().await.unwrap();
+    let first_result = downloader.list_dump_files().await.unwrap();
     assert_eq!(first_result.len(), 5); // 4 data + 1 checksum
 
     // Second call — should use cache, no additional HTTP requests
-    let second_result = downloader.list_s3_files().await.unwrap();
+    let second_result = downloader.list_dump_files().await.unwrap();
     assert_eq!(second_result.len(), 5);
     assert_eq!(first_result.len(), second_result.len());
 
@@ -748,6 +779,7 @@ async fn test_download_discogs_data_with_state_marker_skips() {
     </body></html>"#;
 
     let _year_mock = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_page_html).create_async().await;
+    let _checksum_mock = mock_published_checksums(&mut server, published_checksums_txt(|file_type| format!("state marker {} data", file_type))).await;
 
     // Pre-create all 4 data files with matching checksums
     let file_types = ["artists", "labels", "masters", "releases"];
@@ -830,7 +862,7 @@ async fn test_datasource_set_and_take_state_marker() {
 }
 
 #[tokio::test]
-async fn test_datasource_list_s3_files_via_trait() {
+async fn test_datasource_list_dump_files_via_trait() {
     let temp_dir = TempDir::new().unwrap();
     let mut server = mockito::Server::new_async().await;
     let base_url = format!("{}/", server.url());
@@ -852,7 +884,7 @@ async fn test_datasource_list_s3_files_via_trait() {
     let mut downloader: Box<dyn DataSource> = Box::new(Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap());
 
     // Call through the DataSource trait
-    let files = downloader.list_s3_files().await.unwrap();
+    let files = downloader.list_dump_files().await.unwrap();
     assert_eq!(files.len(), 5);
 }
 
@@ -945,6 +977,7 @@ async fn test_datasource_download_discogs_data_via_trait() {
         <a href="?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt">checksum</a>
     </body></html>"#;
     let _year_mock = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_page_html).create_async().await;
+    let _checksum_mock = mock_published_checksums(&mut server, fake_data_checksums_txt()).await;
 
     // Mock download endpoints
     let file_types = ["artists", "labels", "masters", "releases"];
@@ -1019,7 +1052,7 @@ async fn test_year_directory_non_success_skipped_other_years_succeed() {
     let _good_year = server.mock("GET", "/?prefix=data%2F2025%2F").with_status(200).with_body(good_year_html).create_async().await;
 
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
-    let files = downloader.list_s3_files().await.expect("should still succeed despite one bad year");
+    let files = downloader.list_dump_files().await.expect("should still succeed despite one bad year");
 
     // We should only see files from the working year — and we should see them all.
     assert!(!files.is_empty(), "expected files from the working year");
@@ -1050,6 +1083,7 @@ async fn test_download_metadata_persisted_incrementally_on_mid_batch_failure() {
         <a href="?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt">checksum</a>
     </body></html>"#;
     let _year_mock = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_page_html).create_async().await;
+    let _checksum_mock = mock_published_checksums(&mut server, fake_data_checksums_txt()).await;
 
     // The three earlier files download successfully...
     let mut _ok_mocks = Vec::new();
@@ -1189,7 +1223,7 @@ async fn test_year_body_read_failure_is_logged() {
     let base_url = format!("http://{}/", addr);
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
 
-    let files = downloader.list_s3_files().await.expect("a lost year must not fail the whole listing");
+    let files = downloader.list_dump_files().await.expect("a lost year must not fail the whole listing");
     assert!(files.iter().all(|f| f.name.contains("2025")), "only the readable year can contribute files; got {:?}", files);
 
     let logs = capture.contents();

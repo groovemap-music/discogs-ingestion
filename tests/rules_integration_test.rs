@@ -1,13 +1,13 @@
 //! Integration tests for data quality rules.
 
-use extractor::rules::{CompiledRulesConfig, FlaggedRecordWriter, RulesConfig, Severity, Violation, evaluate_rules};
-use extractor::types::DataMessage;
+use discogs_ingestion::rules::{CompiledRulesConfig, FlaggedRecordWriter, RulesConfig, Severity, Violation, evaluate_rules};
+use discogs_ingestion::types::DataMessage;
 use serde_json::json;
 use std::sync::Arc;
 use tempfile::TempDir;
 
 fn compile_rules(yaml: &str) -> Arc<CompiledRulesConfig> {
-    let config: RulesConfig = serde_yaml_ng::from_str(yaml).unwrap();
+    let config: RulesConfig = serde_saphyr::from_str(yaml).unwrap();
     Arc::new(CompiledRulesConfig::compile(config).unwrap())
 }
 
@@ -122,7 +122,7 @@ fn test_write_violation_info_severity_no_files() {
 
     let violation = Violation {
         rule_name: "info-rule".to_string(),
-        severity: extractor::rules::Severity::Info,
+        severity: discogs_ingestion::rules::Severity::Info,
         field: "some.field".to_string(),
         field_value: "some-value".to_string(),
     };
@@ -159,7 +159,7 @@ fn test_write_violation_capture_files_true_writes_xml_and_json() {
 
     let violation = Violation {
         rule_name: "error-rule".to_string(),
-        severity: extractor::rules::Severity::Error,
+        severity: discogs_ingestion::rules::Severity::Error,
         field: "name".to_string(),
         field_value: "".to_string(),
     };
@@ -180,14 +180,14 @@ fn test_write_violation_capture_files_true_writes_xml_and_json() {
 
 #[test]
 fn test_has_violations_returns_false_when_empty() {
-    let report = extractor::rules::QualityReport::new();
+    let report = discogs_ingestion::rules::QualityReport::new();
     assert!(!report.has_violations(), "empty report should have no violations");
 }
 
 #[test]
 fn test_has_violations_returns_false_after_only_totals() {
     // Incrementing total records without recording any violations must not flip has_violations
-    let mut report = extractor::rules::QualityReport::new();
+    let mut report = discogs_ingestion::rules::QualityReport::new();
     report.increment_total("releases");
     report.increment_total("releases");
     report.increment_total("artists");
@@ -198,9 +198,9 @@ fn test_has_violations_returns_false_after_only_totals() {
 fn test_format_summary_data_type_with_totals_but_no_violations() {
     // A data type that has total records but zero rule violations should appear in the
     // summary with "0 errors, 0 warnings (of N records)"
-    let mut report = extractor::rules::QualityReport::new();
+    let mut report = discogs_ingestion::rules::QualityReport::new();
     // releases has violations, but masters only has totals
-    report.record_violation("releases", "genre-is-numeric", &extractor::rules::Severity::Error);
+    report.record_violation("releases", "genre-is-numeric", &discogs_ingestion::rules::Severity::Error);
     report.increment_total("releases");
     report.increment_total("masters");
     report.increment_total("masters");
@@ -218,7 +218,7 @@ fn test_format_summary_data_type_with_totals_but_no_violations() {
 
 #[test]
 fn test_format_summary_no_violations_message() {
-    let report = extractor::rules::QualityReport::new();
+    let report = discogs_ingestion::rules::QualityReport::new();
     let summary = report.format_summary("20260301");
     assert!(summary.contains("No data quality violations"), "empty report summary should say no violations");
     assert!(summary.contains("20260301"), "summary should include the version string");
@@ -227,8 +227,8 @@ fn test_format_summary_no_violations_message() {
 #[test]
 fn test_quality_report_info_severity_counted() {
     // Verify that info severity violations are counted and appear in format_summary
-    let mut report = extractor::rules::QualityReport::new();
-    report.record_violation("artists", "long-name", &extractor::rules::Severity::Info);
+    let mut report = discogs_ingestion::rules::QualityReport::new();
+    report.record_violation("artists", "long-name", &discogs_ingestion::rules::Severity::Info);
     report.increment_total("artists");
 
     assert!(report.has_violations(), "info violation should count as a violation");
@@ -263,7 +263,7 @@ rules:
 
     let temp_dir = TempDir::new().unwrap();
     let mut writer = FlaggedRecordWriter::new(temp_dir.path(), "20260301");
-    let mut report = extractor::rules::QualityReport::new();
+    let mut report = discogs_ingestion::rules::QualityReport::new();
 
     // Record 1: missing name (error), no profile (no violation on profile since field absent)
     let record1 = json!({"@id": "1"});
@@ -272,7 +272,7 @@ rules:
     report.increment_total("artists");
     for v in &violations1 {
         report.record_violation("artists", &v.rule_name, &v.severity);
-        let capture = matches!(v.severity, extractor::rules::Severity::Error | extractor::rules::Severity::Warning);
+        let capture = matches!(v.severity, discogs_ingestion::rules::Severity::Error | discogs_ingestion::rules::Severity::Warning);
         writer.write_violation("artists", "1", v, Some(raw_xml1), &record1, capture);
     }
 
@@ -284,7 +284,7 @@ rules:
     report.increment_total("artists");
     for v in &violations2 {
         report.record_violation("artists", &v.rule_name, &v.severity);
-        let capture = matches!(v.severity, extractor::rules::Severity::Error | extractor::rules::Severity::Warning);
+        let capture = matches!(v.severity, discogs_ingestion::rules::Severity::Error | discogs_ingestion::rules::Severity::Warning);
         writer.write_violation("artists", "2", v, Some(raw_xml2), &record2, capture);
     }
 
@@ -310,7 +310,7 @@ rules:
 
 #[tokio::test]
 async fn test_message_validator_forwards_all_messages() {
-    use extractor::extractor::message_validator;
+    use discogs_ingestion::extractor::message_validator;
     use tokio::sync::mpsc;
 
     let rules = compile_rules(
@@ -392,7 +392,7 @@ rules:
 
 #[tokio::test]
 async fn test_message_validator_no_violations_clean_report() {
-    use extractor::extractor::message_validator;
+    use discogs_ingestion::extractor::message_validator;
     use tokio::sync::mpsc;
 
     let rules = compile_rules(
@@ -441,7 +441,7 @@ rules:
 
 #[tokio::test]
 async fn test_message_validator_downstream_dropped() {
-    use extractor::extractor::message_validator;
+    use discogs_ingestion::extractor::message_validator;
     use tokio::sync::mpsc;
 
     let rules = compile_rules(

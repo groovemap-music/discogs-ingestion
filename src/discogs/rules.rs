@@ -12,6 +12,7 @@ use crate::types::DataType;
 // ── YAML deserialization types ──────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct RulesConfig {
     #[serde(default)]
     pub skip_records: HashMap<String, Vec<SkipCondition>>,
@@ -22,6 +23,7 @@ pub struct RulesConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct SkipCondition {
     pub field: String,
     pub contains: String,
@@ -29,6 +31,7 @@ pub struct SkipCondition {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct NullifyCondition {
     #[serde(rename = "type")]
     pub condition_type: String,
@@ -37,6 +40,7 @@ pub struct NullifyCondition {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(untagged)]
 pub enum FilterCondition {
     RemoveMatching { field: String, remove_matching: String, reason: String },
@@ -44,6 +48,7 @@ pub enum FilterCondition {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub struct Rule {
     pub name: String,
     pub description: Option<String>,
@@ -53,6 +58,7 @@ pub struct Rule {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Error,
@@ -71,6 +77,7 @@ impl fmt::Display for Severity {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum RuleCondition {
     Range { min: Option<f64>, max: Option<f64> },
@@ -134,7 +141,15 @@ impl RulesConfig {
         // the path comes from operator config, not an HTTP request.
         let contents = std::fs::read_to_string(&canonical) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
             .with_context(|| format!("Failed to read rules file: {:?}", canonical))?;
-        serde_yaml_ng::from_str(&contents).with_context(|| format!("Failed to parse rules YAML: {:?}", canonical))
+        Self::parse(&contents).with_context(|| format!("Failed to parse rules YAML: {:?}", canonical))
+    }
+
+    /// Parse rules YAML, refusing a mapping that repeats a key: a duplicate would silently
+    /// replace an earlier rule or filter list instead of failing the load.
+    pub fn parse(yaml: &str) -> Result<Self> {
+        let mut options = serde_saphyr::Options::default();
+        options.duplicate_keys = serde_saphyr::options::DuplicateKeyPolicy::Error;
+        Ok(serde_saphyr::from_str_with_options(yaml, options)?)
     }
 }
 
@@ -728,7 +743,7 @@ impl FlaggedRecordWriter {
         let type_dir = self.base_dir.join(data_type); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
 
         if let Err(e) = fs::create_dir_all(&type_dir) {
-            tracing::warn!("⚠️ Failed to create flagged directory {:?}: {}", type_dir, e);
+            tracing::warn!("⚠️ Failed to create flagged directory {:?}: {:#}", type_dir, e);
             return;
         }
 
@@ -743,12 +758,12 @@ impl FlaggedRecordWriter {
                 if let Some(xml_bytes) = raw_xml {
                     let xml_path = type_dir.join(format!("{}.xml", safe_id));
                     if let Err(e) = fs::write(&xml_path, xml_bytes) {
-                        tracing::warn!("⚠️ Failed to write flagged XML {:?}: {}", xml_path, e);
+                        tracing::warn!("⚠️ Failed to write flagged XML {:?}: {:#}", xml_path, e);
                     }
                 }
                 let json_path = type_dir.join(format!("{}.json", safe_id));
                 if let Err(e) = fs::write(&json_path, serde_json::to_string_pretty(parsed_json).unwrap_or_default()) {
-                    tracing::warn!("⚠️ Failed to write flagged JSON {:?}: {}", json_path, e);
+                    tracing::warn!("⚠️ Failed to write flagged JSON {:?}: {:#}", json_path, e);
                 }
                 self.written_records.insert(record_key);
             }
@@ -764,7 +779,7 @@ impl FlaggedRecordWriter {
                     self.jsonl_writers.insert(data_type.to_string(), BufWriter::new(file));
                 }
                 Err(e) => {
-                    tracing::warn!("⚠️ Failed to open violations.jsonl {:?}: {}", jsonl_path, e);
+                    tracing::warn!("⚠️ Failed to open violations.jsonl {:?}: {:#}", jsonl_path, e);
                     return;
                 }
             }
@@ -782,7 +797,7 @@ impl FlaggedRecordWriter {
             "timestamp": chrono::Utc::now().to_rfc3339(),
         });
         if let Err(e) = writeln!(writer, "{}", serde_json::to_string(&entry).unwrap_or_default()) {
-            tracing::warn!("⚠️ Failed to write violation entry: {}", e);
+            tracing::warn!("⚠️ Failed to write violation entry: {:#}", e);
         }
     }
 
@@ -791,7 +806,7 @@ impl FlaggedRecordWriter {
         let type_dir = self.base_dir.join(data_type); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
 
         if let Err(e) = fs::create_dir_all(&type_dir) {
-            tracing::warn!("\u{26a0}\u{fe0f} Failed to create flagged directory {:?}: {}", type_dir, e);
+            tracing::warn!("\u{26a0}\u{fe0f} Failed to create flagged directory {:?}: {:#}", type_dir, e);
             return;
         }
 
@@ -803,12 +818,12 @@ impl FlaggedRecordWriter {
             if let Some(xml_bytes) = raw_xml {
                 let xml_path = type_dir.join(format!("{}.xml", safe_id));
                 if let Err(e) = fs::write(&xml_path, xml_bytes) {
-                    tracing::warn!("\u{26a0}\u{fe0f} Failed to write flagged XML {:?}: {}", xml_path, e);
+                    tracing::warn!("\u{26a0}\u{fe0f} Failed to write flagged XML {:?}: {:#}", xml_path, e);
                 }
             }
             let json_path = type_dir.join(format!("{}.json", safe_id));
             if let Err(e) = fs::write(&json_path, serde_json::to_string_pretty(parsed_json).unwrap_or_default()) {
-                tracing::warn!("\u{26a0}\u{fe0f} Failed to write flagged JSON {:?}: {}", json_path, e);
+                tracing::warn!("\u{26a0}\u{fe0f} Failed to write flagged JSON {:?}: {:#}", json_path, e);
             }
             self.written_records.insert(record_key);
         }
@@ -821,7 +836,7 @@ impl FlaggedRecordWriter {
                     self.skip_jsonl_writers.insert(data_type.to_string(), BufWriter::new(file));
                 }
                 Err(e) => {
-                    tracing::warn!("\u{26a0}\u{fe0f} Failed to open skipped.jsonl {:?}: {}", jsonl_path, e);
+                    tracing::warn!("\u{26a0}\u{fe0f} Failed to open skipped.jsonl {:?}: {:#}", jsonl_path, e);
                     return;
                 }
             }
@@ -838,7 +853,7 @@ impl FlaggedRecordWriter {
             "timestamp": chrono::Utc::now().to_rfc3339(),
         });
         if let Err(e) = writeln!(writer, "{}", serde_json::to_string(&entry).unwrap_or_default()) {
-            tracing::warn!("\u{26a0}\u{fe0f} Failed to write skip entry: {}", e);
+            tracing::warn!("\u{26a0}\u{fe0f} Failed to write skip entry: {:#}", e);
         }
     }
 
@@ -881,12 +896,12 @@ impl FlaggedRecordWriter {
             // is built from operator config in `new()` — neither is user input.
             let type_dir = self.base_dir.join(data_type); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
             if let Err(e) = fs::create_dir_all(&type_dir) {
-                tracing::warn!("⚠️ Failed to create flagged directory {:?}: {}", type_dir, e);
+                tracing::warn!("⚠️ Failed to create flagged directory {:?}: {:#}", type_dir, e);
                 continue;
             }
             let report_path = type_dir.join("report.txt"); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
             if let Err(e) = fs::write(&report_path, &summary) {
-                tracing::warn!("⚠️ Failed to write quality report {:?}: {}", report_path, e);
+                tracing::warn!("⚠️ Failed to write quality report {:?}: {:#}", report_path, e);
             }
         }
     }

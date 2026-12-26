@@ -1,6 +1,6 @@
 // Integration tests for message queue module
 
-use extractor::types::{DataMessage, DataType, FileCompleteMessage, Message};
+use discogs_ingestion::types::{DataMessage, DataType, FileCompleteMessage, Message};
 use serde_json::json;
 
 #[test]
@@ -35,6 +35,7 @@ fn test_file_complete_message_serialization() {
         timestamp: chrono::Utc::now(),
         total_processed: 100,
         file: "test.xml.gz".to_string(),
+        skipped_lines: 0,
     };
 
     let serialized = serde_json::to_string(&message).unwrap();
@@ -56,8 +57,13 @@ fn test_message_enum_data_variant() {
 
 #[test]
 fn test_message_enum_file_complete_variant() {
-    let fc_msg =
-        FileCompleteMessage { data_type: "artists".to_string(), timestamp: chrono::Utc::now(), total_processed: 50, file: "test.xml".to_string() };
+    let fc_msg = FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_processed: 50,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     let message = Message::FileComplete(fc_msg);
     let serialized = serde_json::to_string(&message).unwrap();
@@ -115,7 +121,8 @@ fn test_file_complete_message_timestamp() {
     use chrono::Utc;
 
     let now = Utc::now();
-    let message = FileCompleteMessage { data_type: "test".to_string(), timestamp: now, total_processed: 42, file: "file.xml".to_string() };
+    let message =
+        FileCompleteMessage { data_type: "test".to_string(), timestamp: now, total_processed: 42, file: "file.xml".to_string(), skipped_lines: 0 };
 
     let serialized = serde_json::to_string(&message).unwrap();
     let deserialized: FileCompleteMessage = serde_json::from_str(&serialized).unwrap();
@@ -196,8 +203,13 @@ fn test_message_enum_tagged() {
     let json_str = serde_json::to_string(&message).unwrap();
     assert!(json_str.contains("\"type\":\"data\""));
 
-    let fc_msg =
-        FileCompleteMessage { data_type: "test".to_string(), timestamp: chrono::Utc::now(), total_processed: 1, file: "test.xml".to_string() };
+    let fc_msg = FileCompleteMessage {
+        data_type: "test".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_processed: 1,
+        file: "test.xml".to_string(),
+        skipped_lines: 0,
+    };
     let message = Message::FileComplete(fc_msg);
     let json_str = serde_json::to_string(&message).unwrap();
     assert!(json_str.contains("\"type\":\"file_complete\""));
@@ -222,6 +234,7 @@ fn test_file_complete_message_serialization_fields() {
         timestamp: chrono::Utc::now(),
         total_processed: 999,
         file: "test_file.xml.gz".to_string(),
+        skipped_lines: 0,
     };
 
     let json_value = serde_json::to_value(&msg).unwrap();
@@ -334,8 +347,13 @@ fn test_message_size_estimation() {
 
 #[test]
 fn test_file_complete_message_with_zero_processed() {
-    let msg =
-        FileCompleteMessage { data_type: "artists".to_string(), timestamp: chrono::Utc::now(), total_processed: 0, file: "empty.xml".to_string() };
+    let msg = FileCompleteMessage {
+        data_type: "artists".to_string(),
+        timestamp: chrono::Utc::now(),
+        total_processed: 0,
+        file: "empty.xml".to_string(),
+        skipped_lines: 0,
+    };
 
     let serialized = serde_json::to_string(&msg).unwrap();
     let deserialized: FileCompleteMessage = serde_json::from_str(&serialized).unwrap();
@@ -350,6 +368,7 @@ fn test_file_complete_message_with_large_count() {
         timestamp: chrono::Utc::now(),
         total_processed: 1_000_000_000, // 1 billion
         file: "large.xml.gz".to_string(),
+        skipped_lines: 0,
     };
 
     let serialized = serde_json::to_string(&msg).unwrap();

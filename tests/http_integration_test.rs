@@ -1,8 +1,8 @@
 // HTTP Integration tests for discogs_downloader module
 // Tests web scraping and HTTP download functionality with mocked responses
 
-use extractor::discogs_downloader::Downloader;
-use extractor::types::S3FileInfo;
+use discogs_ingestion::discogs_downloader::Downloader;
+use discogs_ingestion::types::S3FileInfo;
 use mockito::Server;
 use tempfile::TempDir;
 use tokio::fs;
@@ -330,6 +330,18 @@ async fn test_download_discogs_data_propagates_download_error() {
         .create_async()
         .await;
 
+    // A published CHECKSUM covering every data file, so the run gets as far as downloading.
+    let published_checksums: String = ["artists", "labels", "masters", "releases"]
+        .iter()
+        .map(|t| format!("{}  discogs_20260101_{t}.xml.gz\n", "0".repeat(64)))
+        .collect();
+    let _checksum = server
+        .mock("GET", "/?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt")
+        .with_status(200)
+        .with_body(published_checksums)
+        .create_async()
+        .await;
+
     // Mock all download endpoints to fail
     for file_type in &["artists.xml.gz", "labels.xml.gz", "masters.xml.gz", "releases.xml.gz"] {
         let path = format!("/?download=data%2Fdiscogs_20260101_{}", file_type);
@@ -473,7 +485,7 @@ async fn test_download_with_state_marker_save_failure() {
     // Exercises the save_state_marker warn! path (downloader.rs line 57)
     // during an actual download_file call. The state marker path points to
     // a non-existent directory so save() fails, but download still succeeds.
-    use extractor::state_marker::StateMarker;
+    use discogs_ingestion::state_marker::StateMarker;
 
     let mut server = Server::new_async().await;
     let temp_dir = TempDir::new().unwrap();

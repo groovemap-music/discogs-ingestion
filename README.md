@@ -1,7 +1,9 @@
 # GrooveMap Discogs ingestion
 
 `discogs-ingestion` downloads, verifies, parses, and normalizes Discogs XML dumps,
-then publishes versioned catalog events to RabbitMQ. This repository owns the Discogs
+then publishes versioned catalog events to RabbitMQ. Every dump file is checked against
+the SHA-256 in the monthly Discogs `CHECKSUM` file; a run whose `CHECKSUM` is missing,
+unreadable, or lacks a data file fails before anything is parsed or published. This repository owns the Discogs
 producer, its data-quality rules, event contract, generated bindings, fixtures, state
 markers, container image, tests, and release artifacts.
 
@@ -33,36 +35,39 @@ just setup
 just check
 ```
 
-To run the service locally you need a RabbitMQ broker. By default the service logs in as
-user `groovemap` with password `groovemap`, so create a matching user (RabbitMQ's built-in
-`guest` user only works from loopback, so do not rely on it), or set `RABBITMQ_USERNAME` and
-`RABBITMQ_PASSWORD` to credentials that exist:
+To see the service work end to end, run the smoke. It needs docker, and starts and removes its
+own RabbitMQ at the pinned deployment image, so there is no broker or user to set up first:
+
+```bash
+just smoke
+```
+
+It creates the `groovemap` user the service logs in as, declares the four exchanges and binds a
+queue to each, processes the four synthetic manifests in `contracts/extractor-smoke/v1/` as one
+dump without downloading anything, then prints the events each queue received and checks them
+against the fixture. It exits 0 only if every queue holds the expected events and one
+`extraction_complete`.
+
+The queues matter: the service fails closed when a message is unroutable, so a run against a
+broker with no queue bound to the exchange logs `312 NO_ROUTE` and fails. That is intended. With
+your own broker, create the user (RabbitMQ's built-in `guest` user only works from loopback) or
+set `RABBITMQ_USERNAME` and `RABBITMQ_PASSWORD`, and bind a queue to each exchange you publish to:
 
 ```bash
 rabbitmqctl add_user groovemap groovemap
 rabbitmqctl set_permissions -p / groovemap ".*" ".*" ".*"
 ```
 
-This example points at a broker on `localhost` and keeps downloaded dumps in `./data`:
+A local-manifest run is one-shot: it exits when its file is done and serves no `/health`. The
+service itself downloads the latest complete monthly Discogs dump set, publishes events, then
+checks again every `PERIODIC_CHECK_DAYS` days, and serves `/health` while it runs:
 
 ```bash
-RABBITMQ_HOST=localhost DISCOGS_ROOT=./data cargo run --locked
-```
-
-The service downloads the latest complete monthly Discogs dump set, publishes events, then
-checks again every `PERIODIC_CHECK_DAYS` days. To try the pipeline without downloading
-public dumps, process the synthetic smoke fixture once:
-
-```bash
-RABBITMQ_HOST=localhost DISCOGS_ROOT=./data cargo run --locked -- \
-  --local-manifest contracts/extractor-smoke/v1/manifest.json
-```
-
-Check that it is up:
-
-```bash
+RABBITMQ_HOST=localhost DISCOGS_ROOT="$HOME/discogs-data" cargo run --locked
 curl http://localhost:8000/health
 ```
+
+SIGTERM or Ctrl+C starts a graceful stop. A second one exits at once, with status 143 or 130.
 
 ## Configuration
 
@@ -77,17 +82,22 @@ Numeric values for `PERIODIC_CHECK_DAYS`, `MAX_WORKERS`, `BATCH_SIZE`, `QUEUE_SI
 | `RABBITMQ_USERNAME` / `RABBITMQ_PASSWORD` | `groovemap` | Broker credentials. Set `<NAME>_FILE` to read the value from a secret file instead. |
 | `DISCOGS_ROOT` | `/discogs-data` | Where dumps and [state markers](docs/state-marker-system.md) are stored. |
 | `DISCOGS_EXCHANGE_PREFIX` | `groovemap-discogs` | Prefix of the RabbitMQ exchanges. |
-| `PERIODIC_CHECK_DAYS` | `15` | Days between checks for a new dump. |
+| `PERIODIC_CHECK_DAYS` | `15` | Days between checks for a new dump. A failed check is retried sooner: after 5 minutes, then with the wait doubling up to 6 hours, until a check succeeds. |
 | `HEALTH_PORT` | `8000` | Port of the HTTP endpoints below. |
+| `HEALTH_BIND` | `127.0.0.1` (`0.0.0.0` in the image) | Address the control server listens on. Publish the image's port on loopback (`-p 127.0.0.1:8000:8000`) or behind a trusted proxy. |
+| `TRIGGER_TOKEN` / `TRIGGER_TOKEN_FILE` | unset | Bearer token `POST /trigger` requires. Unset, `/trigger` answers 503 and starts nothing. |
 | `MAX_WORKERS` | CPU count | Worker count. |
 | `BATCH_SIZE` | `100` | Records per published batch. |
 | `QUEUE_SIZE` | `5000` | Internal queue size. |
 | `PROGRESS_LOG_INTERVAL` | `1000` | Records between progress log lines. |
 | `STATE_SAVE_INTERVAL` | `5000` | Records between [state-marker checkpoints](docs/state-marker-periodic-updates.md). |
+| `PUBLISH_MAX_RECORDS_PER_SEC` | `1500` | Publish pacing in records per second, across all files. Consumers write roughly 530 to 800 records a second, so publishing faster only fills RabbitMQ queues. `0` disables pacing; an empty or unparsable value falls back to `1500`. See [publish rate](docs/publish-rate.md). |
+| `DISCOGS_MAX_MALFORMED_RECORDS` | `0` | Malformed records a dump file may have and still count as extracted. A file with more fails, so it is not announced complete; see [Malformed records](docs/extraction.md#malformed-records). An unparsable value falls back to `0`. |
+| `DISCOGS_KEEP_VERSIONS` | `2` | Complete dump versions to keep in `DISCOGS_ROOT`. Once a version is fully downloaded, verified and extracted, older complete versions beyond this many are deleted (their four `.xml.gz` files, state marker and metadata entries; each deletion is logged with path and size). A version still being processed, or not complete, is never deleted. Must be 1 or more; `0`, a negative or unparsable value stops startup. |
 | `DATA_QUALITY_RULES` | unset | Path to an [extraction rules](docs/extraction-rules-guide.md) YAML file (or `--data-quality-rules`). |
 | `FORCE_REPROCESS` | `false` | Reprocess every file on startup (or `-f` / `--force-reprocess`). |
 | `LOCAL_MANIFEST` | unset | Run a local smoke manifest once (or `--local-manifest`). See [extraction](docs/extraction.md). |
-| `FAILURE_COOLDOWN_SECS` | `600` | Seconds to sleep before exiting after a fatal failure, to avoid restart loops. `0` disables it. |
+| `FAILURE_COOLDOWN_SECS` | `600` | Seconds to sleep before exiting after a fatal failure, to avoid restart loops. `0` disables it. A one-shot `--local-manifest` run skips it, and SIGTERM or Ctrl+C ends it at once. |
 | `LOG_LEVEL` | `INFO` | Case-insensitive `DEBUG`, `INFO`, `WARNING` (or `WARN`), `ERROR`, or `CRITICAL` (same as `ERROR`). Other values fall back to `INFO`; there is no `TRACE`. Applies to this crate; the AMQP client (`lapin`) logs at `warn`, or `info` under `DEBUG`. The container image sets `INFO`. |
 | `ENVIRONMENT` | `development` | See [Structured logging](#structured-logging). |
 
@@ -95,14 +105,21 @@ Telemetry variables are listed under [Telemetry](#telemetry).
 
 ## HTTP endpoints
 
-The service listens on `HEALTH_PORT` (the image exposes `8000` and runs a `/health` check).
+The service listens on `HEALTH_BIND` (default loopback; `0.0.0.0` in the image) and `HEALTH_PORT` (the image exposes `8000` and runs a `/health` check). It answers no cross-origin (CORS) requests.
+
+`POST /trigger` can republish the whole dump (`{"force_reprocess": true}`), so it needs `Authorization: Bearer <TRIGGER_TOKEN>` (`401` without it) and answers `503` while no token is set. The read endpoints need no token. Set the token with `TRIGGER_TOKEN`, or point `TRIGGER_TOKEN_FILE` at a secret file, and publish the port on loopback:
+
+```bash
+docker run --rm -p 127.0.0.1:8000:8000 -e TRIGGER_TOKEN=change-me ...
+curl -X POST -H "Authorization: Bearer $TRIGGER_TOKEN" -H 'content-type: application/json' -d '{"force_reprocess": true}' http://127.0.0.1:8000/trigger
+```
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /health` | Service name, extraction status, per-entity progress, and time since each entity last finished. |
-| `GET /metrics` | JSON progress counters and error count. |
+| `GET /health` | Service name, extraction status, per-entity progress and malformed records, and time since each entity last finished. Answers `200` with `"status": "healthy"`, or `503` with `"status": "unhealthy"` while `extraction_status` is `failed` (until a retry or a `/trigger` run starts). |
+| `GET /metrics` | JSON progress counters, malformed-record counters, and publish error count. |
 | `GET /ready` | `200` once a run has started or finished, otherwise `503`. |
-| `POST /trigger` | Start a run now. Optional JSON body `{"force_reprocess": true}`. Returns `202`, or `409` if a run is active. |
+| `POST /trigger` | Start a run now. Optional JSON body `{"force_reprocess": true}`. Needs the bearer token. Returns `202`, `401` (missing or wrong token), `503` (no token configured), or `409` if a run is active. |
 
 ## Development
 

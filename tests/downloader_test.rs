@@ -1,8 +1,8 @@
 // Additional integration tests for discogs_downloader module
 // Tests S3 file listing, metadata handling, and download logic
 
-use extractor::discogs_downloader::Downloader;
-use extractor::types::{LocalFileInfo, S3FileInfo};
+use discogs_ingestion::discogs_downloader::Downloader;
+use discogs_ingestion::types::{LocalFileInfo, S3FileInfo};
 use std::collections::HashMap;
 use tempfile::TempDir;
 
@@ -185,8 +185,8 @@ async fn test_get_latest_monthly_files_incomplete_set() {
         S3FileInfo { name: "data/discogs_20241201_CHECKSUM.txt".to_string(), size: 100 },
     ];
 
-    let result = downloader.get_latest_monthly_files(&files).unwrap();
-    assert_eq!(result.len(), 0, "Should return empty for incomplete set");
+    let err = downloader.get_latest_monthly_files(&files).unwrap_err();
+    assert!(err.to_string().contains("No complete Discogs dump set found"), "an incomplete set must fail, not succeed empty: {err}");
 }
 
 #[tokio::test]
@@ -449,11 +449,11 @@ async fn test_metadata_json_format() {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// HTTP-based list_s3_files tests using mockito
+// HTTP-based list_dump_files tests using mockito
 // ──────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn test_list_s3_files_scraping_with_valid_data() {
+async fn test_list_dump_files_scraping_with_valid_data() {
     let temp_dir = TempDir::new().unwrap();
 
     let mut server = mockito::Server::new_async().await;
@@ -485,7 +485,7 @@ async fn test_list_s3_files_scraping_with_valid_data() {
         .await;
 
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
-    let files = downloader.list_s3_files().await.unwrap();
+    let files = downloader.list_dump_files().await.unwrap();
 
     assert_eq!(files.len(), 5, "Should find 5 files (4 data + 1 checksum)");
     assert!(files.iter().any(|f| f.name.contains("artists")));
@@ -496,7 +496,7 @@ async fn test_list_s3_files_scraping_with_valid_data() {
 }
 
 #[tokio::test]
-async fn test_list_s3_files_no_files_found() {
+async fn test_list_dump_files_no_files_found() {
     let temp_dir = TempDir::new().unwrap();
 
     let mut server = mockito::Server::new_async().await;
@@ -517,7 +517,7 @@ async fn test_list_s3_files_no_files_found() {
         .await;
 
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
-    let result = downloader.list_s3_files().await;
+    let result = downloader.list_dump_files().await;
 
     assert!(result.is_err(), "Should return error when no files found");
     let err_msg = format!("{}", result.err().unwrap());
@@ -525,7 +525,7 @@ async fn test_list_s3_files_no_files_found() {
 }
 
 #[tokio::test]
-async fn test_list_s3_files_no_year_directories() {
+async fn test_list_dump_files_no_year_directories() {
     let temp_dir = TempDir::new().unwrap();
 
     let mut server = mockito::Server::new_async().await;
@@ -536,7 +536,7 @@ async fn test_list_s3_files_no_year_directories() {
     let _main_mock = server.mock("GET", "/").with_status(200).with_body(main_html).create_async().await;
 
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
-    let result = downloader.list_s3_files().await;
+    let result = downloader.list_dump_files().await;
 
     assert!(result.is_err(), "Should return error when no year directories found");
     let err_msg = format!("{}", result.err().unwrap());
@@ -544,7 +544,7 @@ async fn test_list_s3_files_no_year_directories() {
 }
 
 #[tokio::test]
-async fn test_list_s3_files_caching() {
+async fn test_list_dump_files_caching() {
     let temp_dir = TempDir::new().unwrap();
 
     let mut server = mockito::Server::new_async().await;
@@ -568,11 +568,11 @@ async fn test_list_s3_files_caching() {
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
 
     // First call — scrapes
-    let files1 = downloader.list_s3_files().await.unwrap();
+    let files1 = downloader.list_dump_files().await.unwrap();
     assert_eq!(files1.len(), 5);
 
     // Second call — should use cache (mocks expect only 1 call each)
-    let files2 = downloader.list_s3_files().await.unwrap();
+    let files2 = downloader.list_dump_files().await.unwrap();
     assert_eq!(files2.len(), 5);
 }
 
@@ -634,10 +634,19 @@ async fn test_download_discogs_data_with_mockito() {
         .with_body(compressed.clone())
         .create_async()
         .await;
+    // The published CHECKSUM must cover every data file, or the run refuses to start.
+    let compressed_sha256 = {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(&compressed))
+    };
+    let published_checksums: String = ["artists", "labels", "masters", "releases"]
+        .iter()
+        .map(|file_type| format!("{compressed_sha256}  discogs_20260101_{file_type}.xml.gz\n"))
+        .collect();
     let _dl_checksum = server
         .mock("GET", "/?download=data%2F2026%2Fdiscogs_20260101_CHECKSUM.txt")
         .with_status(200)
-        .with_body(b"checksum data")
+        .with_body(published_checksums)
         .create_async()
         .await;
 
@@ -647,4 +656,52 @@ async fn test_download_discogs_data_with_mockito() {
     assert!(result.is_ok(), "Download should succeed: {:?}", result);
     let files = result.unwrap();
     assert!(files.len() >= 4, "Should download at least 4 files, got {}", files.len());
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Listing-page fixtures. These are RECONSTRUCTED from the link format the scraper's regexes
+// describe, NOT recorded from data.discogs.com (see tests/fixtures/discogs_listing/README.md).
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Serve the fixture listing (index + the 2026 page; 2025 is empty) and run the scraper plus
+/// version selection against it.
+async fn select_from_fixture(year_page: &str) -> anyhow::Result<Vec<S3FileInfo>> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/discogs_listing");
+    let index = std::fs::read_to_string(dir.join("index.html")).unwrap();
+    let year = std::fs::read_to_string(dir.join(year_page)).unwrap();
+
+    let mut server = mockito::Server::new_async().await;
+    let _m1 = server.mock("GET", "/").with_status(200).with_body(index).create_async().await;
+    let _m2 = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year).create_async().await;
+    let _m3 = server.mock("GET", "/?prefix=data%2F2025%2F").with_status(200).with_body("<html></html>").create_async().await;
+
+    let temp_dir = TempDir::new().unwrap();
+    let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), format!("{}/", server.url())).await.unwrap();
+    let files = downloader.list_dump_files().await?;
+    downloader.get_latest_monthly_files(&files)
+}
+
+#[tokio::test]
+async fn test_listing_fixture_complete_set_parses_to_five_files() {
+    let selected = select_from_fixture("year_2026_complete.html").await.unwrap();
+    let mut names: Vec<String> = selected.iter().map(|f| f.name.clone()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["artists", "labels", "masters", "releases"].map(|t| format!("data/2026/discogs_20260201_{t}.xml.gz")),
+        "newest complete month: its four data files (the fifth is its CHECKSUM)"
+    );
+}
+
+#[tokio::test]
+async fn test_listing_fixture_incomplete_newest_month_uses_older_complete_month() {
+    let selected = select_from_fixture("year_2026_newest_incomplete.html").await.unwrap();
+    assert_eq!(selected.len(), 4);
+    assert!(selected.iter().all(|f| f.name.contains("discogs_20260101_")), "Discogs still uploading the newest month: use the complete one");
+}
+
+#[tokio::test]
+async fn test_listing_fixture_changed_markup_is_a_failure_not_success() {
+    let err = select_from_fixture("year_2026_markup_changed.html").await.unwrap_err().to_string();
+    assert!(err.contains("No files found on Discogs website"), "zero parsed links must fail the run: {err}");
 }

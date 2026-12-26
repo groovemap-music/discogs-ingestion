@@ -129,7 +129,7 @@ fn test_extract_data_type() {
 }
 
 #[test]
-fn test_extract_data_type_rejects_musicbrainz_filenames() {
+fn test_extract_data_type_rejects_non_discogs_filenames() {
     assert_eq!(extract_data_type("artist.jsonl.xz"), None);
     assert_eq!(extract_data_type("release-group.jsonl.xz"), None);
     assert_eq!(extract_data_type("mbdump-artist.jsonl.xz"), None);
@@ -716,4 +716,44 @@ fn reopened_marker_continues_and_keeps_completed_files() {
         marker.pending_files(&["discogs_20000101_releases.xml.gz".to_string(), "discogs_20000101_artists.xml.gz".to_string()]),
         vec!["discogs_20000101_artists.xml.gz".to_string()]
     );
+}
+
+#[test]
+fn test_record_malformed_records_per_file_and_in_total() {
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_processing(2);
+    marker.start_file_processing("discogs_20260101_artists.xml.gz");
+    marker.record_malformed_records("discogs_20260101_artists.xml.gz", 2, &[100, 250]);
+    marker.start_file_processing("discogs_20260101_labels.xml.gz");
+    marker.record_malformed_records("discogs_20260101_labels.xml.gz", 5, &[1, 2, 3, 4, 5]);
+
+    let artists = &marker.processing_phase.progress_by_file["discogs_20260101_artists.xml.gz"];
+    assert_eq!(artists.malformed_records, 2);
+    assert_eq!(artists.first_malformed_positions, vec![100, 250]);
+    assert_eq!(marker.processing_phase.malformed_records, 7);
+
+    // Completing the file keeps its count; a later progress update does not reset it.
+    marker.complete_file_processing("discogs_20260101_artists.xml.gz", 40);
+    marker.update_file_progress("discogs_20260101_labels.xml.gz", 10, 10, 1);
+    assert_eq!(marker.processing_phase.progress_by_file["discogs_20260101_artists.xml.gz"].malformed_records, 2);
+    assert_eq!(marker.processing_phase.malformed_records, 7);
+}
+
+#[test]
+fn test_marker_without_malformed_fields_still_loads() {
+    // A marker written before the fields existed has none of them.
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_processing(1);
+    marker.start_file_processing("discogs_20260101_artists.xml.gz");
+    let mut value = serde_json::to_value(&marker).unwrap();
+    value["processing_phase"].as_object_mut().unwrap().remove("malformed_records");
+    let file = value["processing_phase"]["progress_by_file"]["discogs_20260101_artists.xml.gz"].as_object_mut().unwrap();
+    file.remove("malformed_records");
+    file.remove("first_malformed_positions");
+
+    let loaded: StateMarker = serde_json::from_value(value).unwrap();
+    assert_eq!(loaded.processing_phase.malformed_records, 0);
+    let status = &loaded.processing_phase.progress_by_file["discogs_20260101_artists.xml.gz"];
+    assert_eq!(status.malformed_records, 0);
+    assert!(status.first_malformed_positions.is_empty());
 }

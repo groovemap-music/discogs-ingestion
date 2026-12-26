@@ -4,13 +4,14 @@ cargo_audit_tool := "cargo:cargo-audit@0.22.2"
 cargo_cyclonedx_tool := "cargo:cargo-cyclonedx@0.5.9"
 cargo_deny_tool := "cargo:cargo-deny@0.20.2"
 cargo_llvm_cov_tool := "cargo:cargo-llvm-cov@0.9.0"
+cargo_machete_tool := "cargo:cargo-machete@0.10.1"
 
 default:
     @just --list
 
 bootstrap:
     mise install --jobs 1
-    mise install --jobs 1 {{cargo_audit_tool}} {{cargo_cyclonedx_tool}} {{cargo_deny_tool}} {{cargo_llvm_cov_tool}}
+    mise install --jobs 1 {{cargo_audit_tool}} {{cargo_cyclonedx_tool}} {{cargo_deny_tool}} {{cargo_llvm_cov_tool}} {{cargo_machete_tool}}
     # .mise.toml [env] sets RUSTC_WRAPPER=sccache, so the pinned sccache must be on PATH.
     sccache --version
 
@@ -18,7 +19,7 @@ setup: bootstrap
     just hygiene --fetch
     cargo fetch --locked
 
-check: bootstrap format-check lint test contract-check repository-check repository-tests build-check license-check secret-scan bump-preview (hygiene "--base" "origin/main")
+check: bootstrap format-check lint test unused-deps contract-check repository-check repository-tests build-check license-check secret-scan bump-preview (hygiene "--base" "origin/main")
 
 format:
     cargo fmt --all
@@ -57,6 +58,58 @@ test-integration:
     export GM_TEST_AMQP_URL="amqp://guest:guest@127.0.0.1:${port}" GM_TEST_RABBITMQ_CONTAINER="$name"
     timeout 600 cargo test --all-features --locked --lib -- --ignored --test-threads=1
 
+# Quick-start smoke: start a disposable RabbitMQ at the deployment pin, create the `groovemap`
+# user the service logs in as, declare the four exchanges and bind one queue to each (an
+# unroutable publish fails the run closed, so a type with no queue cannot be smoked), run the four
+# synthetic manifests as one dump, then print the events each queue received and check them
+# against the fixture. Always removes the container, its volumes and the scratch data directory.
+# Needs docker. FAILURE_COOLDOWN_SECS=0 makes a failed run exit at once, not after ten minutes.
+smoke:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    name="gm-ingest-smoke-$$"
+    data="$(mktemp -d)"
+    trap 'docker rm -f -v "$name" >/dev/null 2>&1 || true; rm -rf "$data"' EXIT
+    docker run -d --name "$name" --user rabbitmq -p 127.0.0.1::5672 -p 127.0.0.1::15672 {{rabbitmq_image}} >/dev/null
+    amqp_port="$(docker port "$name" 5672/tcp | head -n1 | sed 's/.*://')"
+    api_port="$(docker port "$name" 15672/tcp | head -n1 | sed 's/.*://')"
+    for _ in $(seq 1 60); do
+        docker exec "$name" rabbitmq-diagnostics -q ping >/dev/null 2>&1 && break
+        sleep 2
+    done
+    docker exec "$name" rabbitmq-diagnostics -q ping >/dev/null
+    docker exec "$name" rabbitmq-plugins enable rabbitmq_management >/dev/null
+    docker exec "$name" rabbitmqctl add_user groovemap groovemap >/dev/null
+    docker exec "$name" rabbitmqctl set_user_tags groovemap administrator >/dev/null
+    docker exec "$name" rabbitmqctl set_permissions -p / groovemap ".*" ".*" ".*" >/dev/null
+    api="http://groovemap:groovemap@127.0.0.1:${api_port}/api"
+    for _ in $(seq 1 60); do
+        curl -fsS -o /dev/null "${api}/overview" 2>/dev/null && break
+        sleep 2
+    done
+    for type in artists labels masters releases; do
+        q="groovemap-discogs-${type}"
+        # Same properties the service declares, or its own declare fails PRECONDITION_FAILED.
+        curl -fsS -X PUT -H 'content-type: application/json' "${api}/exchanges/%2F/${q}" \
+            -d '{"type":"fanout","durable":true,"auto_delete":false,"internal":false,"arguments":{}}'
+        curl -fsS -X PUT -H 'content-type: application/json' "${api}/queues/%2F/${q}" \
+            -d '{"durable":true,"auto_delete":false,"arguments":{}}'
+        curl -fsS -X POST -H 'content-type: application/json' "${api}/bindings/%2F/e/${q}/q/${q}" -d '{}'
+    done
+    health_port="$((20000 + RANDOM % 20000))"
+    for manifest in manifest-artists.json manifest-labels.json manifest-masters.json manifest.json; do
+        RABBITMQ_HOST=127.0.0.1 RABBITMQ_PORT="$amqp_port" DISCOGS_ROOT="$data" HEALTH_PORT="$health_port" FAILURE_COOLDOWN_SECS=0 \
+            cargo run --locked -- --local-manifest "contracts/extractor-smoke/v1/${manifest}"
+    done
+    mise exec -- python scripts/smoke_events.py --url "http://127.0.0.1:${api_port}"
+
+# Rewrite the extractor-smoke expected streams from what the code publishes now, then pin their
+# digests and counts in the manifests. By hand only, and review the diff: `just check` and CI
+# only compare the pinned fixtures, and both steps refuse to write when CI is set.
+smoke-fixtures:
+    DISCOGS_SMOKE_BLESS=1 cargo test --all-features --locked --test extractor_smoke_fixture_test -- --ignored --exact bless_the_pinned_event_streams
+    mise exec -- python scripts/refresh_smoke_manifests.py
+
 coverage: bootstrap
     cargo clean
     if [[ "$(uname -s)" == Linux ]]; then export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=bfd"; fi; mise exec {{cargo_llvm_cov_tool}} -- cargo llvm-cov --all-features --locked --lcov --output-path lcov.info
@@ -69,6 +122,9 @@ contract-check:
 
 repository-check:
     mise exec -- python scripts/check-repository.py
+    mise exec -- python scripts/check_error_logging.py
+    mise exec -- python scripts/check_image_toolchain.py
+    mise exec -- python scripts/check_audit_policy.py
 
 # Keep: this focused policy test is the fast feedback path for publication-history
 # tooling; `repository-tests` also retains it in the full repository gate.
@@ -92,6 +148,9 @@ install-check:
 
 build-check:
     cargo check --all-targets --all-features --locked
+
+unused-deps: bootstrap
+    mise exec {{cargo_machete_tool}} -- cargo machete
 
 license-check: bootstrap
     mise exec {{cargo_deny_tool}} -- cargo deny --log-level error check licenses bans sources

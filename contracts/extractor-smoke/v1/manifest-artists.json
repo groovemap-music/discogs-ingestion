@@ -8,19 +8,19 @@
     "name": "groovemap.catalog-events",
     "version": 1,
     "schema": "../../catalog-events/v1/schemas/event.schema.json",
-    "schema_sha256": "5e819b4142e9456219cf8aeda752310dc4ec16b40649b025b5d9297ef779f398"
+    "schema_sha256": "02c27792a4cd4b332c4444981ff0b724cecb8df6bd22e2bcf930f252433d6114"
   },
   "input": {
     "path": "discogs_20000101_artists.xml.gz",
     "media_type": "application/gzip",
-    "sha256": "5d03fc9b834e266d8458c042e69d4fa28f6d7103a4c9153ffafadcdf62400a77",
+    "sha256": "38a58811fd3d5c216536537192f397b5a6f3241faedc5c0ba48b89a35d06a57d",
     "data_type": "artists",
     "records": 1
   },
   "expected_event_stream": {
     "path": "expected-events-artists.ndjson",
     "media_type": "application/x-ndjson",
-    "sha256": "d9e6a7d8d39640a08718b6f398bfe53f464cf86281ddff2ae2f23cf52db9470e",
+    "sha256": "88b9028a44fcd851b452cf371e7bd5ecc8e931b2d5890b8743556c5dfd61dc1b",
     "events": 2,
     "exchange": "groovemap-discogs-artists"
   },

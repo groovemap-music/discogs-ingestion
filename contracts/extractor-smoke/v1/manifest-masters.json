@@ -8,7 +8,7 @@
     "name": "groovemap.catalog-events",
     "version": 1,
     "schema": "../../catalog-events/v1/schemas/event.schema.json",
-    "schema_sha256": "5e819b4142e9456219cf8aeda752310dc4ec16b40649b025b5d9297ef779f398"
+    "schema_sha256": "02c27792a4cd4b332c4444981ff0b724cecb8df6bd22e2bcf930f252433d6114"
   },
   "input": {
     "path": "discogs_20000101_masters.xml.gz",
@@ -20,7 +20,7 @@
   "expected_event_stream": {
     "path": "expected-events-masters.ndjson",
     "media_type": "application/x-ndjson",
-    "sha256": "155b3f22a891144ed2be5581bcae967cfec5be8a2c1590a42ffecd4140d2e2bf",
+    "sha256": "59d616a70bf3be9f72477ba3dc08ce64c1c9b4b6b73c117ec786c597819c8480",
     "events": 2,
     "exchange": "groovemap-discogs-masters"
   },

@@ -44,11 +44,19 @@ pub struct Downloader {
 #[cfg_attr(feature = "test-support", mockall::automock)]
 #[async_trait]
 pub trait DataSource: Send + Sync {
-    async fn list_s3_files(&mut self) -> Result<Vec<S3FileInfo>>;
+    async fn list_dump_files(&mut self) -> Result<Vec<S3FileInfo>>;
     fn get_latest_monthly_files(&self, files: &[S3FileInfo]) -> Result<Vec<S3FileInfo>>;
     async fn download_discogs_data(&mut self) -> Result<Vec<String>>;
     fn set_state_marker(&mut self, state_marker: StateMarker, marker_path: PathBuf);
     fn take_state_marker(&mut self) -> Option<StateMarker>;
+
+    /// The record count the input's manifest declares for `file_name`, when it declares one.
+    ///
+    /// A run checks the file's parsed count against it before announcing the file complete.
+    /// Sources without a manifest (the public Discogs download) declare nothing.
+    fn declared_record_count(&self, _file_name: &str) -> Option<u64> {
+        None
+    }
 }
 
 impl Downloader {
@@ -87,7 +95,7 @@ impl Downloader {
         if let (Some(marker), Some(path)) = (&mut self.state_marker, &self.marker_path)
             && let Err(e) = marker.save(path).await
         {
-            warn!("⚠️ Failed to save state marker: {}", e);
+            warn!("⚠️ Failed to save state marker: {:#}", e);
         }
     }
 
@@ -98,7 +106,7 @@ impl Downloader {
         fs::create_dir_all(&self.output_directory).await.context("Failed to create output directory")?;
 
         // List available files from S3
-        let available_files = self.list_s3_files().await?;
+        let available_files = self.list_dump_files().await?;
 
         // Get latest monthly dump
         let latest_files = self.get_latest_monthly_files(&available_files)?;
@@ -111,28 +119,15 @@ impl Downloader {
         let month = extract_month_from_filename(&latest_files[0].name);
         info!("📅 Latest available month: {}", month);
 
-        // Fetch the Discogs-published CHECKSUM file so each data file's SHA-256 can be
-        // verified against an authoritative source rather than only the self-generated
-        // hash computed from whatever bytes happened to arrive.
-        // Best-effort: if the CHECKSUM file can't be fetched or parsed, log and proceed
-        // without verification rather than blocking the whole dump on a transient
-        // fetch failure — this is additive hardening, not a hard gate.
-        let published_checksums = match Self::find_checksum_entry(&available_files, &latest_files) {
-            Some(checksum_file) => match self.fetch_checksums(&checksum_file).await {
-                Ok(map) => {
-                    info!("🔐 Fetched published CHECKSUM file ({} entries)", map.len());
-                    Some(map)
-                }
-                Err(e) => {
-                    warn!("⚠️ Failed to fetch/parse published CHECKSUM file — proceeding without integrity verification: {}", e);
-                    None
-                }
-            },
-            None => {
-                warn!("⚠️ No CHECKSUM file found alongside the latest monthly dump — proceeding without integrity verification");
-                None
-            }
-        };
+        // The Discogs-published CHECKSUM file is the only authority on whether the bytes that
+        // arrived are the real dump: a 200-response can carry an HTML error page or a
+        // proxy-truncated gzip, and the self-computed hash of those bytes proves nothing.
+        // Without it, such a file is parsed as an empty or partial entity and the run ends
+        // with `extraction_complete`, which tells consumers to purge every row the bad file
+        // didn't carry. So the published checksums are a hard gate: the run fails here,
+        // before anything is downloaded or parsed, unless every data file has a published
+        // entry to be verified against. A transient fetch failure costs one retried run.
+        let published_checksums = self.require_published_checksums(&available_files, &latest_files, &month).await?;
 
         // Start download phase tracking if state marker is available
         if let Some(ref mut marker) = self.state_marker {
@@ -152,10 +147,12 @@ impl Downloader {
             // 200-response body (the exact hole this bead closes). Cross-check the
             // locally-trusted checksum against the published one whenever available, and
             // force a re-download on mismatch instead of trusting it forever.
-            if !needs_download
-                && let Some(ref published) = published_checksums
-                && let Some(expected) = published.get(filename)
-            {
+            let expected = published_checksums
+                .get(filename)
+                .ok_or_else(|| anyhow::anyhow!("Published CHECKSUM has no entry for {}", filename))?
+                .clone();
+
+            if !needs_download {
                 let locally_trusted = self.metadata.get(filename).map(|info| info.checksum.as_str());
                 if locally_trusted != Some(expected.as_str()) {
                     warn!("⚠️ Locally-trusted checksum for {} does not match the published CHECKSUM — forcing re-download", filename);
@@ -187,26 +184,22 @@ impl Downloader {
                         // would be hashed by download_file, recorded as metadata truth, and
                         // never re-downloaded until the next monthly release or a manual
                         // file/metadata deletion.
-                        if let Some(ref published) = published_checksums
-                            && let Some(expected) = published.get(filename)
-                        {
-                            let actual = self.metadata.get(filename).map(|info| info.checksum.clone());
-                            if actual.as_deref() != Some(expected.as_str()) {
-                                error!(
-                                    "❌ Checksum mismatch for {}: expected {} from published CHECKSUM, got {:?}. Deleting corrupt download.",
-                                    filename, expected, actual
-                                );
-                                self.metadata.remove(filename);
-                                let local_path = self.output_directory.join(filename);
-                                if local_path.exists()
-                                    && let Err(e) = fs::remove_file(&local_path).await
-                                {
-                                    warn!("⚠️ Failed to remove corrupt file {}: {}", filename, e);
-                                }
-                                return Err(anyhow::anyhow!("Checksum verification failed for {} against published CHECKSUM", filename));
+                        let actual = self.metadata.get(filename).map(|info| info.checksum.clone());
+                        if actual.as_deref() != Some(expected.as_str()) {
+                            error!(
+                                "❌ Checksum mismatch for {}: expected {} from published CHECKSUM, got {:?}. Deleting corrupt download.",
+                                filename, expected, actual
+                            );
+                            self.metadata.remove(filename);
+                            let local_path = self.output_directory.join(filename);
+                            if local_path.exists()
+                                && let Err(e) = fs::remove_file(&local_path).await
+                            {
+                                warn!("⚠️ Failed to remove corrupt file {}: {:#}", filename, e);
                             }
-                            debug!("🔐 Verified {} against published CHECKSUM", filename);
+                            return Err(anyhow::anyhow!("Checksum verification failed for {} against published CHECKSUM", filename));
                         }
+                        debug!("🔐 Verified {} against published CHECKSUM", filename);
 
                         info!("✅ Successfully downloaded: {}", filename);
 
@@ -219,7 +212,7 @@ impl Downloader {
                         // Best-effort: a save failure only costs a re-download next run, so
                         // warn and continue rather than abort.
                         if let Err(e) = self.save_metadata() {
-                            warn!("⚠️ Failed to persist metadata after downloading {}: {}", filename, e);
+                            warn!("⚠️ Failed to persist metadata after downloading {}: {:#}", filename, e);
                         }
 
                         // Track file download in state marker with actual downloaded size, and
@@ -240,7 +233,7 @@ impl Downloader {
                         downloaded_files.push(filename.to_string());
                     }
                     Err(e) => {
-                        error!("❌ Failed to download {}: {}", filename, e);
+                        error!("❌ Failed to download {}: {:#}", filename, e);
                         return Err(e).context(format!("Failed to download {}", filename));
                     }
                 }
@@ -326,7 +319,7 @@ impl Downloader {
                     let year_html = match year_response.text().await {
                         Ok(html) => html,
                         Err(e) => {
-                            warn!("⚠️ Failed to read year {} directory body: {}", year, e);
+                            warn!("⚠️ Failed to read year {} directory body: {:#}", year, e);
                             continue;
                         }
                     };
@@ -370,7 +363,7 @@ impl Downloader {
                     continue;
                 }
                 Err(e) => {
-                    warn!("⚠️ Failed to fetch year {} directory: {}", year, e);
+                    warn!("⚠️ Failed to fetch year {} directory: {:#}", year, e);
                     continue;
                 }
             }
@@ -392,7 +385,7 @@ impl Downloader {
         Ok(ids)
     }
 
-    pub async fn list_s3_files(&mut self) -> Result<Vec<S3FileInfo>> {
+    pub async fn list_dump_files(&mut self) -> Result<Vec<S3FileInfo>> {
         if let Some(ref cached) = self.cached_files {
             debug!("📋 Using cached file list ({} files)", cached.len());
             return Ok(cached.clone());
@@ -460,8 +453,48 @@ impl Downloader {
             }
         }
 
-        warn!("No complete version found with all expected data files");
-        Ok(Vec::new())
+        // No listed version is complete. That is a failed check, not a quiet success: when the
+        // listing markup changes so that one link stops matching, every month looks one file
+        // short and an `Ok(empty)` here would report success forever while ingesting nothing.
+        // An incomplete *newest* month alone never reaches this point (an older complete month
+        // is used above, and Discogs uploading the newest one is normal); only "no complete
+        // month at all" does, which is what a broken scraper looks like.
+        Err(anyhow::anyhow!("{}", Self::describe_no_complete_version(files, &ids)))
+    }
+
+    /// Explain why no complete dump set was found: how many links parsed in total, and, for the
+    /// newest version, which of the five expected file types matched and which did not.
+    fn describe_no_complete_version(files: &[S3FileInfo], ids: &std::collections::HashMap<String, Vec<S3FileInfo>>) -> String {
+        const EXPECTED: [&str; 5] = ["artists", "labels", "masters", "releases", "CHECKSUM"];
+
+        let Some(newest) = ids.keys().max() else {
+            return format!(
+                "No complete Discogs dump set found: {} listing links parsed, none with a discogs_<date>_<type> name; \
+                 the listing markup or the link patterns have probably changed",
+                files.len()
+            );
+        };
+
+        let found: Vec<&str> = EXPECTED.iter().copied().filter(|kind| ids[newest].iter().any(|f| Self::file_kind(&f.name) == Some(*kind))).collect();
+        let missing: Vec<&str> = EXPECTED.iter().copied().filter(|kind| !found.contains(kind)).collect();
+
+        format!(
+            "No complete Discogs dump set found: {} listing links parsed across {} versions; newest version {} has {} of 5 files \
+             (matched: [{}], missing: [{}]); the listing markup or the link patterns have probably changed",
+            files.len(),
+            ids.len(),
+            newest,
+            ids[newest].len(),
+            found.join(", "),
+            missing.join(", ")
+        )
+    }
+
+    /// The file-type part of `discogs_<date>_<type>.<ext>`, e.g. `artists` or `CHECKSUM`.
+    fn file_kind(name: &str) -> Option<&str> {
+        let basename = std::path::Path::new(name).file_name().and_then(|f| f.to_str())?;
+        let tail = basename.splitn(3, '_').nth(2)?;
+        Some(tail.split('.').next().unwrap_or(tail))
     }
 
     /// Locate the CHECKSUM entry sharing the same version id as `data_files`, among the
@@ -479,6 +512,36 @@ impl Downloader {
                 basename.contains("CHECKSUM") && basename.split('_').nth(1) == Some(version_id)
             })
             .cloned()
+    }
+
+    /// Fetch the published CHECKSUM for the version of `data_files` and require an entry for
+    /// every one of them. Errors when the version lists no CHECKSUM file, when it cannot be
+    /// fetched or parsed, or when any data file has no line in it — each of those leaves at
+    /// least one file with nothing to verify its bytes against.
+    async fn require_published_checksums(&self, files: &[S3FileInfo], data_files: &[S3FileInfo], month: &str) -> Result<HashMap<String, String>> {
+        let checksum_file = Self::find_checksum_entry(files, data_files).ok_or_else(|| {
+            anyhow::anyhow!("No published CHECKSUM file is listed for the {} Discogs dump; refusing to download unverifiable data", month)
+        })?;
+
+        let published = self.fetch_checksums(&checksum_file).await.with_context(|| {
+            format!("Failed to fetch or parse the published CHECKSUM file {}; refusing to download unverifiable data", checksum_file.name)
+        })?;
+
+        let missing: Vec<&str> = data_files
+            .iter()
+            .map(|f| std::path::Path::new(&f.name).file_name().and_then(|n| n.to_str()).unwrap_or(&f.name))
+            .filter(|filename| !published.contains_key(*filename))
+            .collect();
+        if !missing.is_empty() {
+            return Err(anyhow::anyhow!(
+                "Published CHECKSUM file {} has no entry for {}; refusing to download unverifiable data",
+                checksum_file.name,
+                missing.join(", ")
+            ));
+        }
+
+        info!("🔐 Fetched published CHECKSUM file ({} entries, all {} data files covered)", published.len(), data_files.len());
+        Ok(published)
     }
 
     /// Fetch and parse the Discogs-published CHECKSUM file for a version, mapping each data
@@ -575,7 +638,7 @@ impl Downloader {
                 if local_path.exists()
                     && let Err(e) = fs::remove_file(&local_path).await
                 {
-                    warn!("⚠️ Failed to remove partial file before retry: {}", e);
+                    warn!("⚠️ Failed to remove partial file before retry: {:#}", e);
                 }
                 let delay_ms = RETRY_BASE_DELAY_MS * (1u64 << (attempt - 2));
                 warn!("🔄 Retry {}/{} for {} (waiting {}ms)...", attempt - 1, MAX_DOWNLOAD_RETRIES - 1, filename, delay_ms);
@@ -591,7 +654,7 @@ impl Downloader {
             let response = match self.client.get(&download_url).await {
                 Ok(r) => r,
                 Err(e) => {
-                    let msg = format!("Failed to start HTTP download from {}: {}", download_url, e);
+                    let msg = format!("Failed to start HTTP download from {}: {:#}", download_url, e);
                     warn!("⚠️ Attempt {}/{}: {}", attempt, MAX_DOWNLOAD_RETRIES, msg);
                     last_error = Some(anyhow::anyhow!(msg));
                     continue;
@@ -627,7 +690,7 @@ impl Downloader {
                     Ok(chunk) => {
                         hasher.update(&chunk);
                         if let Err(e) = file.write_all(&chunk).await {
-                            stream_error = Some(anyhow::anyhow!("Failed to write chunk to file: {}", e));
+                            stream_error = Some(anyhow::anyhow!("Failed to write chunk to file: {:#}", e));
                             break;
                         }
                         downloaded += chunk.len() as u64;
@@ -649,26 +712,26 @@ impl Downloader {
                         }
                     }
                     Err(e) => {
-                        stream_error = Some(anyhow::anyhow!("Failed to read HTTP response chunk: {}", e));
+                        stream_error = Some(anyhow::anyhow!("Failed to read HTTP response chunk: {:#}", e));
                         break;
                     }
                 }
             }
 
             if let Some(err) = stream_error {
-                warn!("⚠️ Attempt {}/{} failed for {}: {}", attempt, MAX_DOWNLOAD_RETRIES, filename, err);
+                warn!("⚠️ Attempt {}/{} failed for {}: {:#}", attempt, MAX_DOWNLOAD_RETRIES, filename, err);
                 last_error = Some(err);
                 continue;
             }
 
             if let Err(e) = file.flush().await {
-                warn!("⚠️ Attempt {}/{} failed to flush {}: {}", attempt, MAX_DOWNLOAD_RETRIES, filename, e);
-                last_error = Some(anyhow::anyhow!("Failed to flush file: {}", e));
+                warn!("⚠️ Attempt {}/{} failed to flush {}: {:#}", attempt, MAX_DOWNLOAD_RETRIES, filename, e);
+                last_error = Some(anyhow::anyhow!("Failed to flush file: {:#}", e));
                 continue;
             }
             if let Err(e) = file.sync_data().await {
-                warn!("⚠️ Attempt {}/{} failed to sync {}: {}", attempt, MAX_DOWNLOAD_RETRIES, filename, e);
-                last_error = Some(anyhow::anyhow!("Failed to sync file: {}", e));
+                warn!("⚠️ Attempt {}/{} failed to sync {}: {:#}", attempt, MAX_DOWNLOAD_RETRIES, filename, e);
+                last_error = Some(anyhow::anyhow!("Failed to sync file: {:#}", e));
                 continue;
             }
 
@@ -699,7 +762,7 @@ impl Downloader {
         if local_path.exists()
             && let Err(e) = fs::remove_file(&local_path).await
         {
-            warn!("⚠️ Failed to remove partial file after all retries: {}", e);
+            warn!("⚠️ Failed to remove partial file after all retries: {:#}", e);
         }
 
         crate::telemetry::record_error(crate::telemetry::Stage::Download);
@@ -749,12 +812,12 @@ fn load_metadata(output_directory: &Path) -> Result<HashMap<String, LocalFileInf
             // treating a corrupt one as fatal crash-looped the service forever. Quarantine
             // it and start fresh — the worst case is re-verifying/re-downloading dumps,
             // which `should_download` already handles safely via checksums.
-            warn!("⚠️ Failed to parse metadata file, starting with empty metadata: {}", e);
+            warn!("⚠️ Failed to parse metadata file, starting with empty metadata: {:#}", e);
 
             let corrupt_path = output_directory.join(".discogs_metadata.json.corrupt");
             match std::fs::rename(&metadata_file, &corrupt_path) {
                 Ok(()) => warn!("⚠️ Quarantined corrupt metadata file to: {}", corrupt_path.display()),
-                Err(rename_err) => warn!("⚠️ Failed to quarantine corrupt metadata file: {}", rename_err),
+                Err(rename_err) => warn!("⚠️ Failed to quarantine corrupt metadata file: {:#}", rename_err),
             }
 
             Ok(HashMap::new())
@@ -796,8 +859,8 @@ fn extract_month_from_filename(filename: &str) -> String {
 
 #[async_trait]
 impl DataSource for Downloader {
-    async fn list_s3_files(&mut self) -> Result<Vec<S3FileInfo>> {
-        Downloader::list_s3_files(self).await
+    async fn list_dump_files(&mut self) -> Result<Vec<S3FileInfo>> {
+        Downloader::list_dump_files(self).await
     }
 
     fn get_latest_monthly_files(&self, files: &[S3FileInfo]) -> Result<Vec<S3FileInfo>> {
