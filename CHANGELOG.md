@@ -3,6 +3,61 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.6.0 (2026-12-25)
+
+### Release notes
+
+#### Breaking changes
+
+These changes need action from existing deployments and callers. Each item says what to do.
+
+- **`POST /trigger` needs a bearer token, and the operations console's extraction button stops working until it sends one.** The request needs `Authorization: Bearer <token>`, where the token is `TRIGGER_TOKEN` or the contents of the file `TRIGGER_TOKEN_FILE` names. It answers `401` with a wrong or missing token, and `503` while no token is set, in which case it starts nothing. Set a token, and send it from every caller. catalog-api's extraction trigger (`/api/admin/extractions/trigger`) and the deployment compose file do not send one yet, so the console's extraction button fails against this release until a catalog-api that sends the token ships and the compose file passes the same token to both services. `GET /health`, `GET /ready` and `GET /metrics` need no token.
+- **The control server binds `HEALTH_BIND`, loopback by default, and CORS is gone.** The default is `127.0.0.1`; an address that does not parse also falls back to it. The image sets `HEALTH_BIND=0.0.0.0` so a published port reaches it, so publish that port on loopback (`-p 127.0.0.1:8000:8000`) or behind a trusted proxy. A browser page can no longer call the endpoints, because the service answers no cross-origin requests.
+- **One malformed record now fails its file.** v0.5.1 skipped up to 100 malformed records per dump file and carried on. `DISCOGS_MAX_MALFORMED_RECORDS` now defaults to `0`, so the first malformed record fails the file: it sends no `file_complete`, is not marked completed, and the version sends no `extraction_complete`, so the run reports failure. The parser reads the whole file first, so the count is the file's total. See the count on `GET /health` as `malformed_records` per entity, on `GET /metrics` as `malformed_records_<entity>` and `malformed_records_total`, and in the state marker (`.extraction_status_<version>.json` in `DISCOGS_ROOT`) under `processing_phase.progress_by_file`, as `malformed_records` and `first_malformed_positions` (decompressed byte positions) per file, and in total as `processing_phase.malformed_records`. The first five are also logged at `warning`. Raising the limit accepts that many lost records per file. The default is `0` because a consumer purges the rows an extraction did not refresh once `extraction_complete` arrives, so a dropped record would become a deleted row downstream. Raise it only after deciding those records may be lost; the count still travels as `skipped_lines` in `file_complete` and `skipped_line_counts` in `extraction_complete`. A value that is not a whole number silently means `0`, so check the value you set.
+- **Old complete dumps are deleted.** Once a version is fully downloaded, verified and extracted, dumps older than the newest `DISCOGS_KEEP_VERSIONS` complete versions (default `2`) are deleted from `DISCOGS_ROOT`: their four `.xml.gz` files, state marker and metadata entries, each logged with its path and size. A version still being processed, or not complete, is never deleted. To keep more, set `DISCOGS_KEEP_VERSIONS` to a larger number, and copy out any older dump you need before upgrading. `0`, a negative number or a value that is not a whole number stops startup.
+- **A published `CHECKSUM` is required.** A version with no listed `CHECKSUM` file, or one that cannot be fetched or parsed, fails the run before a dump is downloaded, and a download that does not match it is discarded and fails. There is nothing to configure.
+- **Bad dumps fail the run instead of completing.** A truncated, empty or non-dump file, a file whose parsed record count differs from its manifest's declared count, and a listing with no complete dump set now fail the run. Before, they could report success. Fix or re-fetch the dump, then reprocess with `force_reprocess`.
+- **The library crate is `discogs_ingestion`.** It was `extractor`. A program that depends on the library must change its `use extractor::` paths. The binary and image keep the name `discogs-ingestion`.
+
+#### Other changes
+
+- A data event now writes the record's `id` once; before, the key appeared twice, which a strict consumer rejects. Every data event also carries `dump_version` (`YYYYMMDD`), equal to `extraction_complete.version`, and `file_complete` carries `skipped_lines`. These are additive fields in the v1 contract.
+- **Record hashes do not change, so consumers do not rewrite rows.** `sha256` is still computed over the normalized record with its `id`, and `dump_version` sits outside the hash, so an unchanged record keeps its hash across this release and across dumps.
+- A rules file that repeats a mapping key is now refused at load instead of one entry silently replacing the other.
+- A dump file made of several gzip members is now read to the end.
+- Extraction failures log the full cause chain, and a refused broker login names the user and vhost.
+
+### Feat
+
+- **contract**: stamp dump_version on every published Discogs record
+- **retention**: delete old complete Discogs dumps, keeping DISCOGS_KEEP_VERSIONS
+
+### Fix
+
+- **security**: patch rustix memory-safety advisory (#32)
+- **security**: update rustix to patched 1.1.6
+- **discogs**: log run-completion lines only on success and one error summary on failure
+- **downloader**: fail a run that finds no complete dump set instead of reporting success
+- **deps**: move off yanked and flagged crates and make cargo audit deny warnings
+- **image**: build on the toolchain just check runs and fail the check on drift
+- **logging**: log the full error chain and name the broker target and an auth refusal
+- **health**: require a token for /trigger, drop CORS, and listen on loopback by default
+- **types**: write a data event's record id once and pin real-shape artist and label fixtures
+- **manifest**: fail a run whose parsed record count differs from the manifest's declared count
+- **docs**: document PUBLISH_MAX_RECORDS_PER_SEC and test the README lists every env var
+- **docs**: keep quick-start dumps and state markers out of the repo
+- **runtime**: retry a failed periodic check with backoff and report it on /health
+- **runtime**: let SIGTERM and Ctrl+C stop the failure cooldown
+- **docs**: add just smoke and point the quick start at it
+- **parser**: count malformed records and fail the file past an operator limit
+- **parser**: resync after a malformed record only on a record directly inside the root
+- **parser**: fail truncated, empty and non-dump files instead of completing them
+- **downloader**: require the published CHECKSUM before downloading a dump
+
+### Refactor
+
+- remove repo-split leftovers and rename lib crate to discogs_ingestion
+
 ## v0.5.1 (2026-12-07)
 
 ### Release notes
