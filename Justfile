@@ -103,6 +103,13 @@ smoke:
     done
     mise exec -- python scripts/smoke_events.py --url "http://127.0.0.1:${api_port}"
 
+# Rewrite the extractor-smoke expected streams from what the code publishes now, then pin their
+# digests and counts in the manifests. By hand only, and review the diff: `just check` and CI
+# only compare the pinned fixtures, and both steps refuse to write when CI is set.
+smoke-fixtures:
+    DISCOGS_SMOKE_BLESS=1 cargo test --all-features --locked --test extractor_smoke_fixture_test -- --ignored --exact bless_the_pinned_event_streams
+    mise exec -- python scripts/refresh_smoke_manifests.py
+
 coverage: bootstrap
     cargo clean
     if [[ "$(uname -s)" == Linux ]]; then export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=bfd"; fi; mise exec {{cargo_llvm_cov_tool}} -- cargo llvm-cov --all-features --locked --lcov --output-path lcov.info
@@ -172,14 +179,16 @@ release-dry-run: check
     bash scripts/release-dry-run.sh
 
 # CI's required publication-hygiene step, at the revision this repository pins reusable-ci.yml to.
+# `--fetch` first proves the pinned SHA is the commit its `# vX.Y.Z` tag peels to in
+# groovemap-music/automation, and fetches exactly that verified SHA (needs network).
 hygiene *args:
     #!/usr/bin/env bash
     set -euo pipefail
     set -- {{args}}
-    pin="$(cat .github/workflows/*.yml | sed -nE 's#^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*groovemap-music/automation/\.github/workflows/reusable-ci\.yml@([^[:space:]]+).*#\2#p' | sort -u)"
-    if [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
-      echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
-      exit 2
+    if [[ "${1:-}" == --fetch ]]; then
+      pin="$(python3 -I -B scripts/verify_automation_pin.py --verify --print-pin reusable-ci.yml)"
+    else
+      pin="$(python3 -I -B scripts/verify_automation_pin.py --print-pin reusable-ci.yml)"
     fi
     cache="$(git rev-parse --git-common-dir)/publication-hygiene"
     script="$cache/$pin.py"

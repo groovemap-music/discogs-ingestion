@@ -103,7 +103,13 @@ fn test_extraction_progress_default() {
 
 #[test]
 fn test_message_serialization() {
-    let data_msg = DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data: serde_json::json!({"test": "value"}), raw_xml: None };
+    let data_msg = DataMessage {
+        id: "123".to_string(),
+        sha256: "abc".to_string(),
+        data: serde_json::json!({"test": "value"}),
+        dump_version: String::new(),
+        raw_xml: None,
+    };
 
     let serialized = serde_json::to_string(&data_msg).unwrap();
     let deserialized: DataMessage = serde_json::from_str(&serialized).unwrap();
@@ -116,7 +122,7 @@ fn test_message_serialization() {
 #[test]
 fn a_data_event_writes_the_record_id_once() {
     let data = json!({"id": "123", "name": "Aphex Twin", "aliases": [{"id": "7", "name": "AFX"}]});
-    let message = Message::Data(DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data, raw_xml: None });
+    let message = Message::Data(DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data, dump_version: String::new(), raw_xml: None });
 
     let wire = serde_json::to_string(&message).unwrap();
     assert_eq!(wire, r#"{"type":"data","id":"123","sha256":"abc","aliases":[{"id":"7","name":"AFX"}],"name":"Aphex Twin"}"#);
@@ -128,9 +134,85 @@ fn a_data_event_writes_the_record_id_once() {
     assert_eq!(serde_json::to_string(&Message::Data(read)).unwrap(), wire);
 }
 
+/// `dump_version` is written once, beside `id` and `sha256`, and read back into the envelope.
+/// The hand-written serializer once dropped it silently: the field's serde attributes still read
+/// as though a derive wrote it.
+#[test]
+fn a_data_event_writes_its_dump_version_once() {
+    let data = json!({"id": "123", "name": "Aphex Twin", "dump_version": "19990101"});
+    let message =
+        Message::Data(DataMessage { id: "123".to_string(), sha256: "abc".to_string(), data, dump_version: "20260101".to_string(), raw_xml: None });
+
+    let wire = serde_json::to_string(&message).unwrap();
+    assert_eq!(wire, r#"{"type":"data","id":"123","sha256":"abc","dump_version":"20260101","name":"Aphex Twin"}"#);
+
+    let Message::Data(read) = serde_json::from_str::<Message>(&wire).unwrap() else { panic!("expected a data event") };
+    assert_eq!(read.dump_version, "20260101", "the reader takes dump_version into the envelope");
+    assert_eq!(read.data, json!({"name": "Aphex Twin"}), "and leaves it out of the record");
+    assert_eq!(serde_json::to_string(&Message::Data(read)).unwrap(), wire);
+}
+
+/// An empty dump version is left off the wire, and an event published before the field existed
+/// reads back with it empty: the field is optional within v1.
+#[test]
+fn a_data_event_without_a_dump_version_omits_it() {
+    let message = Message::Data(DataMessage {
+        id: "1".to_string(),
+        sha256: "abc".to_string(),
+        data: json!({"name": "x"}),
+        dump_version: String::new(),
+        raw_xml: Some(b"<artist/>".to_vec()),
+    });
+    let wire = serde_json::to_string(&message).unwrap();
+    assert_eq!(wire, r#"{"type":"data","id":"1","sha256":"abc","name":"x"}"#, "no dump_version and no raw_xml");
+
+    let Message::Data(read) = serde_json::from_str::<Message>(&wire).unwrap() else { panic!("expected a data event") };
+    assert_eq!(read.dump_version, "");
+    assert_eq!(read.raw_xml, None);
+}
+
+/// The serde derive `DataMessage` had before its hand-written serializer, attribute for
+/// attribute. For a record without its own `id` (where the derive wrote `id` twice) the two must
+/// put the same keys and values on the wire, so the hand-written one dropped nothing.
+#[derive(serde::Serialize)]
+struct DerivedDataMessage {
+    id: String,
+    sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    dump_version: String,
+    #[serde(flatten)]
+    data: serde_json::Value,
+    #[serde(skip)]
+    raw_xml: Option<Vec<u8>>,
+}
+
+#[test]
+fn the_data_event_serializer_writes_what_the_derive_wrote() {
+    for dump_version in ["", "20260101"] {
+        for raw_xml in [None, Some(b"<label/>".to_vec())] {
+            let data = json!({"name": "Planet E", "sublabels": [{"id": 31405, "name": "I Ner Zon Sounds"}]});
+            let derived = DerivedDataMessage {
+                id: "1".to_string(),
+                sha256: "abc".to_string(),
+                dump_version: dump_version.to_string(),
+                data: data.clone(),
+                raw_xml: raw_xml.clone(),
+            };
+            let handwritten = DataMessage { id: "1".to_string(), sha256: "abc".to_string(), dump_version: dump_version.to_string(), data, raw_xml };
+            assert_eq!(
+                serde_json::to_value(&handwritten).unwrap(),
+                serde_json::to_value(&derived).unwrap(),
+                "dump_version {dump_version:?}, raw_xml {:?}",
+                derived.raw_xml
+            );
+        }
+    }
+}
+
 #[test]
 fn a_data_event_rejects_a_record_that_is_not_an_object() {
-    let message = DataMessage { id: "1".to_string(), sha256: String::new(), data: json!(["not", "a", "record"]), raw_xml: None };
+    let message =
+        DataMessage { id: "1".to_string(), sha256: String::new(), data: json!(["not", "a", "record"]), dump_version: String::new(), raw_xml: None };
     assert!(serde_json::to_string(&message).is_err());
 }
 
@@ -151,7 +233,8 @@ fn test_file_complete_message() {
 
 #[test]
 fn test_message_enum_data() {
-    let data_msg = DataMessage { id: "1".to_string(), sha256: "hash".to_string(), data: serde_json::json!({}), raw_xml: None };
+    let data_msg =
+        DataMessage { id: "1".to_string(), sha256: "hash".to_string(), data: serde_json::json!({}), dump_version: String::new(), raw_xml: None };
 
     let message = Message::Data(data_msg);
     match message {

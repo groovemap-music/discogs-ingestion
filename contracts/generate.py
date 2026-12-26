@@ -22,6 +22,9 @@ SOURCE = "discogs"
 # reads one shape from both sources.
 SKIPPED_LINES_FIELD = "skipped_lines"
 SKIPPED_LINE_COUNTS_FIELD = "skipped_line_counts"
+# Additive v1 envelope field on data events: the dump version (YYYYMMDD) the record came from,
+# equal to the run's extraction_complete version. Named as the MusicBrainz producer names it.
+DUMP_VERSION_FIELD = "dump_version"
 
 # The vocabularies are vendored verbatim from the design repository (see
 # contracts/catalog-events/README.md); they are never generated or rewritten here.
@@ -121,8 +124,8 @@ def queue_name(consumer: str, entity: str) -> str:
 '''
 
 
-def fixture(name: str, payload: dict[str, Any]) -> str:
-    return json_text({"type": "data", "id": f"contract-{SOURCE}-{name}", "sha256": "", **payload})
+def fixture(name: str, dump_version: str, payload: dict[str, Any]) -> str:
+    return json_text({"type": "data", "id": f"contract-{SOURCE}-{name}", "sha256": "", "dump_version": dump_version, **payload})
 
 
 def render_all() -> dict[Path, str]:
@@ -130,6 +133,9 @@ def render_all() -> dict[Path, str]:
     if definition["source"]["name"] != SOURCE:
         raise ValueError("definition is not Discogs-owned")
     manifest = source_manifest(definition)
+    # One version for the whole fixture extraction: the data fixtures carry it as
+    # `dump_version` and the extraction_complete fixture as `version`, as a real run does.
+    fixture_dump_version = definition["fixture_dump_version"]
     rendered = {
         CONTRACT_ROOT / "contract.json": json_text(manifest),
         CONTRACT_ROOT / "bindings" / "python" / "catalog_contract.py": render_python(manifest),
@@ -139,26 +145,31 @@ def render_all() -> dict[Path, str]:
             "timestamp": "2000-01-01T00:00:00Z", "total_processed": 1, SKIPPED_LINES_FIELD: 0,
         }),
         CONTRACT_ROOT / "fixtures" / "extraction-complete.json": json_text({
-            "type": "extraction_complete", "version": "contract-fixture",
+            "type": "extraction_complete", "version": fixture_dump_version,
             "started_at": "2000-01-01T00:00:00Z", "timestamp": "2000-01-01T00:00:01Z",
             "record_counts": {"artists": 1}, SKIPPED_LINE_COUNTS_FIELD: {"artists": 0},
         }),
     }
     for name, payload in definition["fixture_payloads"].items():
-        rendered[CONTRACT_ROOT / "fixtures" / f"{SOURCE}-{name}.data.json"] = fixture(name, payload)
+        rendered[CONTRACT_ROOT / "fixtures" / f"{SOURCE}-{name}.data.json"] = fixture(name, fixture_dump_version, payload)
     return rendered
 
 
 def schema_errors() -> list[str]:
-    """Check the hand-maintained event schema still declares the additive control fields.
+    """Check the hand-maintained event schema still declares the additive v1 fields.
 
     The control schemas reject unknown properties, so a field the producer sends must be
-    declared; it must also stay optional, since a message published before it existed has
-    none and must still validate.
+    declared; the data schema allows unknown properties, so only its declaration gives
+    consumers `dump_version`'s type. Each must also stay optional, since a message published
+    before it existed has none and must still validate.
     """
     errors: list[str] = []
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    for event, field in (("file_complete", SKIPPED_LINES_FIELD), ("extraction_complete", SKIPPED_LINE_COUNTS_FIELD)):
+    for event, field in (
+        ("data", DUMP_VERSION_FIELD),
+        ("file_complete", SKIPPED_LINES_FIELD),
+        ("extraction_complete", SKIPPED_LINE_COUNTS_FIELD),
+    ):
         definition = schema["$defs"][event]
         if field not in definition["properties"]:
             errors.append(f"{event} events do not declare {field}")

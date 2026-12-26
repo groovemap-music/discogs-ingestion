@@ -365,11 +365,11 @@ async fn normalize_one(data_type: DataType, record: Value) -> DataMessage {
     let (in_sender, in_receiver) = mpsc::channel::<DataMessage>(1);
     let (out_sender, mut out_receiver) = mpsc::channel::<DataMessage>(1);
     in_sender
-        .send(DataMessage { id: "1".to_string(), sha256: String::new(), data: record, raw_xml: None })
+        .send(DataMessage { id: "1".to_string(), sha256: String::new(), data: record, dump_version: String::new(), raw_xml: None })
         .await
         .expect("the message is queued");
     drop(in_sender);
-    message_normalizer(in_receiver, out_sender, data_type).await.expect("the normalizer runs");
+    message_normalizer(in_receiver, out_sender, data_type, "20260101".to_string()).await.expect("the normalizer runs");
     out_receiver.recv().await.expect("the normalizer emits the message")
 }
 

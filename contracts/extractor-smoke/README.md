@@ -31,8 +31,9 @@ hash, completion signal, and catalog-event schema version.
 
 `v1/manifest.json` and its releases input are a single-file contract, and released-fixture
 and media smokes pin them, so they change only with the producer's event contract: the
-`file_complete` events in the expected streams carry `skipped_lines` (0 for these clean
-inputs), and each manifest records the event schema digest. A single-file run
+`data` events in the expected streams carry `dump_version` (`20000101`, the dump stamp), the
+`file_complete` events carry `skipped_lines` (0 for these clean inputs), and each manifest
+records the event schema digest. A single-file run
 completes only the type it extracted (a stale-row purge starts on a type's
 `extraction_complete`, so signalling an unextracted type would purge rows nothing
 refreshed). A releases-only fixture therefore can never finish a whole import, and a gate
@@ -63,3 +64,12 @@ none, so they are independent of the release record. All four files are packaged
 image under `/usr/share/discogs-ingestion/contracts/extractor-smoke/v1/`.
 
 Compare each stream with the normalizer described above.
+
+## Regenerating the expected streams
+
+When the producer's event contract changes, `just smoke-fixtures` reruns each manifest's input
+through the production path, rewrites its expected stream (normalized as above, one key-sorted
+JSON object per line) and pins the new stream, input and schema digests and the event count in
+the manifest. It accepts whatever the code publishes, so review the diff as the contract change
+it is. It is never part of `just check` or CI, which only compare the pinned files, and it
+refuses to write when `CI` is set.

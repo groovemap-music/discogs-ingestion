@@ -1,2 +1,5 @@
 * @groovemap-music/maintainers
 
+# The shared-workflow pins and the verifier that proves they name their release.
+/.github/workflows/ @groovemap-music/maintainers
+/scripts/verify_automation_pin.py @groovemap-music/maintainers

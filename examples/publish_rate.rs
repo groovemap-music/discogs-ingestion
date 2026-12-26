@@ -64,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
                             let id = format!("{f}-{}", sent + i);
                             let mut data = template.clone();
                             data["id"] = id.clone().into();
-                            DataMessage { id, sha256: "0".repeat(64), data, raw_xml: None }
+                            DataMessage { id, sha256: "0".repeat(64), data, dump_version: String::new(), raw_xml: None }
                         })
                         .collect();
                     q.publish_batch(msgs, DataType::Releases).await?;
