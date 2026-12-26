@@ -64,3 +64,12 @@ none, so they are independent of the release record. All four files are packaged
 image under `/usr/share/discogs-ingestion/contracts/extractor-smoke/v1/`.
 
 Compare each stream with the normalizer described above.
+
+## Regenerating the expected streams
+
+When the producer's event contract changes, `just smoke-fixtures` reruns each manifest's input
+through the production path, rewrites its expected stream (normalized as above, one key-sorted
+JSON object per line) and pins the new stream, input and schema digests and the event count in
+the manifest. It accepts whatever the code publishes, so review the diff as the contract change
+it is. It is never part of `just check` or CI, which only compare the pinned files, and it
+refuses to write when `CI` is set.

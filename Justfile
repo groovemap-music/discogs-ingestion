@@ -103,6 +103,13 @@ smoke:
     done
     mise exec -- python scripts/smoke_events.py --url "http://127.0.0.1:${api_port}"
 
+# Rewrite the extractor-smoke expected streams from what the code publishes now, then pin their
+# digests and counts in the manifests. By hand only, and review the diff: `just check` and CI
+# only compare the pinned fixtures, and both steps refuse to write when CI is set.
+smoke-fixtures:
+    DISCOGS_SMOKE_BLESS=1 cargo test --all-features --locked --test extractor_smoke_fixture_test -- --ignored --exact bless_the_pinned_event_streams
+    mise exec -- python scripts/refresh_smoke_manifests.py
+
 coverage: bootstrap
     cargo clean
     if [[ "$(uname -s)" == Linux ]]; then export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=bfd"; fi; mise exec {{cargo_llvm_cov_tool}} -- cargo llvm-cov --all-features --locked --lcov --output-path lcov.info
