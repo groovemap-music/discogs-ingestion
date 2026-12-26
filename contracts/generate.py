@@ -22,6 +22,9 @@ SOURCE = "discogs"
 # reads one shape from both sources.
 SKIPPED_LINES_FIELD = "skipped_lines"
 SKIPPED_LINE_COUNTS_FIELD = "skipped_line_counts"
+# Additive v1 envelope field on data events: the dump version (YYYYMMDD) the record came from,
+# equal to the run's extraction_complete version. Named as the MusicBrainz producer names it.
+DUMP_VERSION_FIELD = "dump_version"
 
 # The vocabularies are vendored verbatim from the design repository (see
 # contracts/catalog-events/README.md); they are never generated or rewritten here.
@@ -153,15 +156,20 @@ def render_all() -> dict[Path, str]:
 
 
 def schema_errors() -> list[str]:
-    """Check the hand-maintained event schema still declares the additive control fields.
+    """Check the hand-maintained event schema still declares the additive v1 fields.
 
     The control schemas reject unknown properties, so a field the producer sends must be
-    declared; it must also stay optional, since a message published before it existed has
-    none and must still validate.
+    declared; the data schema allows unknown properties, so only its declaration gives
+    consumers `dump_version`'s type. Each must also stay optional, since a message published
+    before it existed has none and must still validate.
     """
     errors: list[str] = []
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-    for event, field in (("file_complete", SKIPPED_LINES_FIELD), ("extraction_complete", SKIPPED_LINE_COUNTS_FIELD)):
+    for event, field in (
+        ("data", DUMP_VERSION_FIELD),
+        ("file_complete", SKIPPED_LINES_FIELD),
+        ("extraction_complete", SKIPPED_LINE_COUNTS_FIELD),
+    ):
         definition = schema["$defs"][event]
         if field not in definition["properties"]:
             errors.append(f"{event} events do not declare {field}")

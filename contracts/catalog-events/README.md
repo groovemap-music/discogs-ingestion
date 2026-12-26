@@ -44,6 +44,7 @@ so a consumer can tell an older record from a newer one. It is an envelope field
 
 `dump_version` is **additive within v1**: the event schema declares it optional, so records
 published before it was added still validate. The name matches the MusicBrainz producer's.
+`just contract-check` fails if the schema stops declaring it or makes it required.
 
 ## The `media` field
 
