@@ -9,8 +9,8 @@ real listing exists in this repository, its history, or the sibling GrooveMap re
 - file links: `?download=data%2F<YYYY>%2Fdiscogs_<YYYYMMDD>_<type>.<ext>`
 
 The surrounding markup is invented. They prove the parser handles that link format, not that the
-live page still uses it. Replace them with a real capture once the operator approves one, and
-record the capture date here.
+live page still uses it. A real capture (2026-12-27) is in `recorded/` (see its README); these
+remain for the failure cases it cannot show, such as an incomplete month and changed markup.
 
 - `index.html`: top-level page (year directories)
 - `year_2026_complete.html`: newest month complete (4 data files + CHECKSUM), plus an older month
