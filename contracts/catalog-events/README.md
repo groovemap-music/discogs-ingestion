@@ -53,6 +53,10 @@ so a consumer can tell an older record from a newer one. It is an envelope field
 
 `dump_version` is **additive within v1**: the event schema declares it optional, so records
 published before it was added still validate. The name matches the MusicBrainz producer's.
+When present it is a `YYYYMMDD` string (the schema's `pattern` is `^[0-9]{8}$`), as is
+`extraction_complete`'s `version`; the fixtures carry `20000101`. A release's `labels[].id` is a
+string, the XML attribute as read, never an integer; the schema declares it and the release
+fixture uses `"895"`.
 `just contract-check` fails if the schema stops declaring it or makes it required.
 
 ## The `media` field

@@ -878,7 +878,7 @@ fn summary_logs(success: bool, shutdown: bool, failed: &[&str], finished: &[&str
 fn successful_run_logs_success_lines_with_real_file_names() {
     let out = summary_logs(true, false, &[], &["b_labels.xml.gz", "a_artists.xml.gz"], 42);
     assert!(out.contains("All processing complete! Finished files: a_artists.xml.gz, b_labels.xml.gz"), "{out}");
-    assert!(out.contains("42 total records extracted"), "{out}");
+    assert!(out.contains("42 records extracted in this run"), "{out}");
     assert!(!out.contains("Run failed"), "{out}");
 }
 
@@ -914,4 +914,131 @@ fn completion_counts_report_sent_and_rule_skipped_records_apart() {
     assert_eq!(counts.records.get("artists"), Some(&3));
     assert_eq!(counts.rule_skipped.get("artists"), Some(&2));
     assert_eq!(counts.skipped_lines.get("artists"), Some(&0), "rule-skipped records are not malformed ones");
+}
+
+// ── A stop during a file: every stage ends before the file call returns ──────────────────
+
+/// A publisher that is slow, counts what reaches it, and raises the shutdown flag on its first
+/// batch, so the stop arrives while the file is being published.
+struct StoppingPublisher {
+    flag: Option<Arc<AtomicBool>>,
+    published: std::sync::atomic::AtomicU64,
+    file_completes: std::sync::atomic::AtomicU64,
+    extraction_completes: std::sync::atomic::AtomicU64,
+}
+
+impl StoppingPublisher {
+    fn new(flag: Option<Arc<AtomicBool>>) -> Arc<Self> {
+        Arc::new(Self { flag, published: Default::default(), file_completes: Default::default(), extraction_completes: Default::default() })
+    }
+}
+
+#[async_trait::async_trait]
+impl MessagePublisher for StoppingPublisher {
+    async fn setup_exchange(&self, _data_type: DataType) -> Result<()> {
+        Ok(())
+    }
+    async fn publish(&self, _message: crate::types::Message, _data_type: DataType) -> Result<()> {
+        Ok(())
+    }
+    async fn publish_batch(&self, messages: Vec<DataMessage>, _data_type: DataType) -> Result<()> {
+        if let Some(flag) = &self.flag {
+            flag.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.published.fetch_add(messages.len() as u64, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn send_file_complete(&self, _data_type: DataType, _file_name: &str, _total: u64, _skipped: FileSkips) -> Result<()> {
+        self.file_completes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn send_extraction_complete(
+        &self,
+        _version: &str,
+        _started_at: chrono::DateTime<chrono::Utc>,
+        _record_counts: HashMap<String, u64>,
+        _skipped: crate::message_queue::ExtractionSkips,
+        _data_types: &[DataType],
+    ) -> Result<()> {
+        self.extraction_completes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Stop a file part way, with or without rules, and check what the call leaves behind.
+async fn stop_a_file_part_way(rules: Option<Arc<CompiledRulesConfig>>) {
+    const FILE: &str = "discogs_20260101_artists.xml.gz";
+    const TOTAL: u64 = 3000;
+
+    let root = tempfile::TempDir::new().unwrap();
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<artists>\n");
+    for id in 1..=TOTAL {
+        xml.push_str(&format!("<artist><id>{id}</id><name>Artist {id}</name></artist>\n"));
+    }
+    xml.push_str("</artists>");
+    std::fs::write(root.path().join(FILE), gzip_bytes(xml.as_bytes())).unwrap();
+
+    let config = Arc::new(ExtractorConfig { discogs_root: root.path().to_path_buf(), batch_size: 10, queue_size: 4, ..Default::default() });
+    let marker_path = StateMarker::file_path(root.path(), "20260101");
+    let marker = Arc::new(tokio::sync::Mutex::new(StateMarker::new("20260101".to_string())));
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let wait = Duration::from_secs(30);
+
+    // First run: the stop arrives with the first published batch.
+    let flag = Arc::new(AtomicBool::new(false));
+    let stopping = StoppingPublisher::new(Some(flag.clone()));
+    let expectations = FileExpectations { declared_records: None, shutdown_flag: Some(flag.clone()) };
+    let first = tokio::time::timeout(
+        wait,
+        process_file(FILE, config.clone(), state.clone(), marker.clone(), marker_path.clone(), stopping.clone(), rules.clone(), expectations),
+    )
+    .await
+    .expect("a stop must end the file call, not hang it");
+    assert!(first.is_err(), "a file stopped part way is not a finished file");
+
+    // The call returned only after every stage ended, so what was handed on is published and
+    // the marker on disk is saved with the file still pending.
+    let published = stopping.published.load(Ordering::SeqCst);
+    assert!(published > 0 && published < TOTAL, "stopped part way: {published}");
+    assert_eq!(stopping.file_completes.load(Ordering::SeqCst), 0);
+    assert_eq!(stopping.extraction_completes.load(Ordering::SeqCst), 0);
+    let saved = StateMarker::load(&marker_path).await.unwrap().expect("the marker was saved");
+    let progress = saved.processing_phase.progress_by_file.get(FILE).expect("progress recorded");
+    assert_eq!(progress.status, PhaseStatus::InProgress);
+    assert_eq!(progress.records_extracted, published, "the saved progress matches what was published");
+    assert_eq!(saved.pending_files(&[FILE.to_string()]), vec![FILE.to_string()], "the next start picks the file up again");
+
+    // Second run, no stop: the whole file is published from its start.
+    let marker = Arc::new(tokio::sync::Mutex::new(saved));
+    let publisher = StoppingPublisher::new(None);
+    tokio::time::timeout(wait, process_file(FILE, config, state, marker, marker_path, publisher.clone(), rules, FileExpectations::default()))
+        .await
+        .expect("the resumed file finishes")
+        .unwrap();
+    assert_eq!(publisher.published.load(Ordering::SeqCst), TOTAL);
+    assert_eq!(publisher.file_completes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_stop_during_a_file_ends_every_stage_before_the_call_returns() {
+    stop_a_file_part_way(None).await;
+}
+
+#[tokio::test]
+async fn a_stop_during_a_file_with_rules_ends_every_stage_before_the_call_returns() {
+    let rules = compile_test_rules(
+        r#"
+rules:
+  artists:
+    - name: name_required
+      field: name
+      condition: {type: required}
+      severity: error
+"#,
+    );
+    stop_a_file_part_way(Some(rules)).await;
 }

@@ -5,11 +5,24 @@
       "properties": {
         "dump_version": {
           "minLength": 1,
+          "pattern": "^[0-9]{8}$",
           "type": "string"
         },
         "id": {
           "minLength": 1,
           "type": "string"
+        },
+        "labels": {
+          "description": "Present on release events. Each label's id is the XML attribute the producer reads, so a string, never an integer.",
+          "items": {
+            "properties": {
+              "id": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
         },
         "sha256": {
           "type": "string"
@@ -62,6 +75,7 @@
         },
         "version": {
           "minLength": 1,
+          "pattern": "^[0-9]{8}$",
           "type": "string"
         }
       },

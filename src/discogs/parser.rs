@@ -338,7 +338,7 @@ pub struct XmlParser {
     capture_raw_xml: bool,
     /// Log the first few records of each kind and record parse telemetry. See [`Self::quiet`].
     report: bool,
-    /// Stop a check pass early when this is set.
+    /// Stop reading, in a check pass or a publishing pass, once this is set.
     shutdown: Option<Arc<AtomicBool>>,
 }
 
@@ -356,6 +356,14 @@ impl XmlParser {
     /// stops with an error once `shutdown` is set.
     pub fn checker(data_type: DataType, shutdown: Option<Arc<AtomicBool>>) -> Self {
         Self { data_type, sender: None, capture_raw_xml: false, report: true, shutdown }
+    }
+
+    /// Stop reading at the next record once `shutdown` is set, so a stop request ends a
+    /// publishing pass between batches instead of after the whole file. The records already
+    /// sent still flow down the pipeline, which saves the file's progress before it ends.
+    pub fn with_shutdown(mut self, shutdown: Option<Arc<AtomicBool>>) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     /// Do not log the first few records of each kind, nor count them in telemetry: a check

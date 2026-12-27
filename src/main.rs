@@ -34,7 +34,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     // Initialize tracing with LOG_LEVEL environment variable
-    // Supports: DEBUG, INFO, WARNING, ERROR, CRITICAL (maps to Rust's trace, debug, info, warn, error)
+    // Supports: DEBUG, INFO, WARNING, ERROR, CRITICAL (maps to Rust's debug, info, warn, error; any other value means info)
     let log_level = std::env::var("LOG_LEVEL").unwrap_or_else(|_| "INFO".to_string());
     let filter = build_tracing_filter(&log_level);
 
@@ -116,15 +116,31 @@ async fn main() -> Result<()> {
     let state = Arc::new(RwLock::new(runtime::ExtractorState::default()));
     let trigger = Arc::new(Mutex::new(None::<bool>));
 
-    // Start health server
-    let health_server = HealthServer::new(config.health_port, state.clone(), trigger.clone())
-        .with_bind(config.health_bind)
-        .with_trigger_token(config.trigger_token.clone());
-    let health_handle = tokio::spawn(async move {
-        if let Err(e) = health_server.run().await {
-            error!("❌ Health server error: {:#}", e);
-        }
-    });
+    // A manifest run is one-shot and serves no /health, so it binds no port. The service binds
+    // its control port before it does anything else and stops with an error when it cannot:
+    // running on without /health would leave an orchestrator nothing to probe.
+    let one_shot = args.local_manifest.is_some();
+    let health_handle = if one_shot {
+        None
+    } else {
+        let health_server = HealthServer::new(config.health_port, state.clone(), trigger.clone())
+            .with_bind(config.health_bind)
+            .with_trigger_token(config.trigger_token.clone());
+        let listener = match health_server.bind_listener().await {
+            Ok(listener) => listener,
+            Err(e) => {
+                error!("❌ Health server: {:#}", e);
+                telemetry::shutdown_metrics(meter_provider).await;
+                telemetry::shutdown_traces(trace_provider).await;
+                std::process::exit(1);
+            }
+        };
+        Some(tokio::spawn(async move {
+            if let Err(e) = health_server.serve(listener).await {
+                error!("❌ Health server error: {:#}", e);
+            }
+        }))
+    };
 
     // Set up signal handlers
     let shutdown = setup_shutdown_handler();
@@ -132,7 +148,6 @@ async fn main() -> Result<()> {
     // Create factory for message queue connections
     let mq_factory: Arc<dyn runtime::MessageQueueFactory> = Arc::new(runtime::DefaultMessageQueueFactory::default());
 
-    let one_shot = args.local_manifest.is_some();
     let extraction_result = discogs::run_extraction_loop(
         config.clone(),
         state.clone(),
@@ -147,7 +162,9 @@ async fn main() -> Result<()> {
 
     // Cleanup
     info!("🛑 Shutting down discogs-ingestion...");
-    health_handle.abort();
+    if let Some(handle) = health_handle {
+        handle.abort();
+    }
 
     // Flush the final metric export and the last spans before the process goes away, on
     // BOTH exit paths — the failure path below ends in process::exit, which runs no

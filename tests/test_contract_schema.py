@@ -34,7 +34,7 @@ class ContractSchemaTests(unittest.TestCase):
 
     def test_shipped_schema_declares_dump_version_as_a_non_empty_string(self) -> None:
         data = SHIPPED["$defs"]["data"]
-        self.assertEqual(data["properties"]["dump_version"], {"minLength": 1, "type": "string"})
+        self.assertEqual(data["properties"]["dump_version"], {"minLength": 1, "pattern": "^[0-9]{8}$", "type": "string"})
         self.assertNotIn("dump_version", data["required"])
 
     def test_rejects_a_schema_that_drops_dump_version(self) -> None:

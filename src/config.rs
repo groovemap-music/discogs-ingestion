@@ -5,16 +5,20 @@ use std::path::PathBuf;
 
 use crate::generated::catalog_contract::DEFAULT_EXCHANGE_PREFIX;
 
-/// The control-server variables, listed in `--help` (the README configuration table has the rest).
+/// The variables a first run needs, listed in `--help` (the README configuration table has the rest).
 pub const CONTROL_SETTINGS: &[(&str, &str, &str)] = &[
-    ("HEALTH_PORT", "8000", "Port of the HTTP control server."),
-    ("HEALTH_BIND", "127.0.0.1", "Address the control server listens on (the image sets 0.0.0.0)."),
+    ("RABBITMQ_HOST", "rabbitmq", "Broker host. The default is a Compose service hostname; set it for any other setup."),
+    ("RABBITMQ_USERNAME", "groovemap", "Broker user (RABBITMQ_PASSWORD is its password)."),
+    ("DISCOGS_ROOT", "/discogs-data", "Where dumps and state markers are stored."),
+    ("DISCOGS_MAX_MALFORMED_RECORDS", "0", "Malformed records a dump file may have and still count as extracted."),
     ("DISCOGS_KEEP_VERSIONS", "2", "Complete dump versions to keep in DISCOGS_ROOT; older complete versions are deleted. Must be 1 or more."),
+    ("HEALTH_PORT", "8000", "Port of the HTTP control server (service mode only; a --local-manifest run binds none)."),
+    ("HEALTH_BIND", "127.0.0.1", "Address the control server listens on (the image sets 0.0.0.0)."),
     ("TRIGGER_TOKEN", "unset", "Bearer token POST /trigger requires; TRIGGER_TOKEN_FILE reads it from a file. Unset disables /trigger."),
 ];
 
 pub fn env_help() -> String {
-    let mut out = String::from("Control server environment variables:\n");
+    let mut out = String::from("Environment variables (the README configuration table lists all of them):\n");
     for (name, default, help) in CONTROL_SETTINGS {
         out.push_str(&format!("  {}  (default: {})\n      {}\n", name, default, help));
     }

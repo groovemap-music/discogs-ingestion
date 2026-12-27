@@ -363,6 +363,22 @@ pub(crate) fn spawn_shutdown_flag_monitor(shutdown: Arc<tokio::sync::Notify>) ->
     flag
 }
 
+/// Run `work` until it finishes or `shutdown_flag` is set, whichever comes first. `None` means a
+/// stop was requested and `work` was dropped. For the steps before any record is published
+/// (listing the dumps, downloading them): a request that hangs would otherwise ignore the one
+/// SIGTERM a container stop sends, and the runtime would follow it with a kill.
+pub(crate) async fn until_shutdown<T>(shutdown_flag: &AtomicBool, work: impl std::future::Future<Output = T>) -> Option<T> {
+    let stopped = async {
+        while !shutdown_flag.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        output = work => Some(output),
+        () = stopped => None,
+    }
+}
+
 /// Decide the outcome of an initial (first-run) extraction from whether processing succeeded and
 /// whether a shutdown was requested.
 ///

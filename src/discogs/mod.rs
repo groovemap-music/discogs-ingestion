@@ -30,7 +30,7 @@ use crate::config::ExtractorConfig;
 use crate::message_queue::{ExtractionSkips, FileSkips, MessagePublisher};
 use crate::runtime::{
     BatcherConfig, CheckSchedule, ExtractionStatus, ExtractorState, MessageQueueFactory, initial_run_outcome, message_batcher, message_publisher,
-    progress_reporter, reset_status_after_failed_check, spawn_shutdown_flag_monitor, wait_for_trigger,
+    progress_reporter, reset_status_after_failed_check, spawn_shutdown_flag_monitor, until_shutdown, wait_for_trigger,
 };
 use crate::state_marker::{PhaseStatus, ProcessingDecision, StateMarker};
 use crate::telemetry;
@@ -110,7 +110,11 @@ pub async fn process_discogs_run(
     }
 
     // Get file list to determine version
-    let available_files = downloader.list_dump_files().await.context("Failed to list dump files")?;
+    let Some(listed) = until_shutdown(&shutdown_flag, downloader.list_dump_files()).await else {
+        info!("🛑 Shutdown requested while listing the dumps, stopping before anything is downloaded");
+        return Ok(false);
+    };
+    let available_files = listed.context("Failed to list dump files")?;
     let latest_files = downloader.get_latest_monthly_files(&available_files)?;
 
     if latest_files.is_empty() {
@@ -123,7 +127,7 @@ pub async fn process_discogs_run(
     }
 
     // Extract version from first filename
-    // `latest_files[0].name` is an S3 object key from the Discogs public bucket — operator-controlled, not user input.
+    // `latest_files[0].name` is a path scraped from the Discogs data page — operator-controlled, not user input.
     let first_filename = Path::new(&latest_files[0].name) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
         .file_name()
         .and_then(|n| n.to_str())
@@ -187,7 +191,11 @@ pub async fn process_discogs_run(
             // is the version reopened: the download pass re-downloads that file, which drops
             // its processed status, and the file is processed and announced again. Nothing on
             // disk is hashed to find out, only the small CHECKSUM file is fetched.
-            let published = downloader.published_checksums(&available_files, &latest_files).await.with_context(|| {
+            let Some(published) = until_shutdown(&shutdown_flag, downloader.published_checksums(&available_files, &latest_files)).await else {
+                info!("🛑 Shutdown requested while reading the published checksums, stopping");
+                return Ok(false);
+            };
+            let published = published.with_context(|| {
                 format!("Version {version} is complete, but its published CHECKSUM could not be read to rule out a re-uploaded file")
             })?;
             let reuploaded = published.map(|published| reuploaded_files(&state_marker, &published, &candidates)).unwrap_or_default();
@@ -231,7 +239,11 @@ pub async fn process_discogs_run(
     downloader.set_state_marker(state_marker, marker_path.clone());
 
     // Download latest data (this will now track timestamps properly)
-    let data_files = downloader.download_discogs_data().await.context("Failed to download Discogs data")?;
+    let Some(downloaded) = until_shutdown(&shutdown_flag, downloader.download_discogs_data()).await else {
+        info!("🛑 Shutdown requested during the download, stopping; the next start resumes it");
+        return Ok(false);
+    };
+    let data_files = downloaded.context("Failed to download Discogs data")?;
 
     // Get state marker back from downloader
     let mut state_marker = downloader.take_state_marker().ok_or_else(|| anyhow::anyhow!("State marker missing after download"))?;
@@ -273,6 +285,10 @@ pub async fn process_discogs_run(
             }
         }
     }
+
+    // Records that earlier runs of this version already extracted (rehydrated above). The final
+    // statistics count only what this run extracted.
+    let carried_records = state.read().await.extraction_progress.total();
 
     // Use the ORIGINAL processing start time persisted in the state marker for the
     // extraction_complete signal — NOT this (possibly resumed) process's start time.
@@ -536,7 +552,13 @@ pub async fn process_discogs_run(
     // Summarise only now: a failed extraction_complete broadcast above also flips `success`.
     {
         let s = state.read().await;
-        log_run_summary(success, shutdown_requested, &failed_files, &s.completed_files, s.extraction_progress.total());
+        log_run_summary(
+            success,
+            shutdown_requested,
+            &failed_files,
+            &s.completed_files,
+            s.extraction_progress.total().saturating_sub(carried_records),
+        );
     }
 
     // Mark extraction complete in state marker only after extraction_complete was sent
@@ -570,7 +592,7 @@ fn describe_files<'a>(files: impl IntoIterator<Item = &'a String>) -> String {
 fn log_run_summary(success: bool, shutdown_requested: bool, failed_files: &[String], finished: &HashSet<String>, records: u64) {
     if success {
         info!("🎉 All processing complete! Finished files: {}", describe_files(finished));
-        info!("📊 Final statistics: {} total records extracted", records);
+        info!("📊 Final statistics: {} records extracted in this run", records);
     } else if shutdown_requested {
         warn!("🛑 Run interrupted: finished files: {}; records extracted so far: {}", describe_files(finished), records);
     } else {
@@ -939,12 +961,13 @@ pub async fn process_file(
             let batcher_handle = tokio::spawn(async move { message_batcher(normalized_receiver, batch_sender, batcher_config).await });
 
             let parser_handle = tokio::spawn({
+                let parse_shutdown = expectations.shutdown_flag.clone();
                 let file_path = config.discogs_root.join(file_name); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
                 // Built here, while the root span is current, so it becomes its child; then
                 // carried across the spawn boundary, which `tracing` does not do on its own.
                 let parse_span = telemetry::parse_span();
                 async move {
-                    let parser = XmlParser::with_options(data_type, parse_sender, true);
+                    let parser = XmlParser::with_options(data_type, parse_sender, true).with_shutdown(parse_shutdown);
                     let parser = if quiet { parser.quiet() } else { parser };
                     parser.parse_file(&file_path).await
                 }
@@ -969,7 +992,7 @@ pub async fn process_file(
             publisher_result?;
 
             if report.has_violations() {
-                // file_name comes from S3 file listing (operator-controlled, not user input)
+                // file_name comes from the dump file listing (operator-controlled, not user input)
                 let version_for_report = extract_version_from_filename(
                     Path::new(file_name).file_name().and_then(|n| n.to_str()).unwrap_or(""), // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
                 )
@@ -983,10 +1006,11 @@ pub async fn process_file(
             // parser -> normalizer (normalize + hash) -> batcher — no validator, but normalization
             // and hashing still happen so consumers receive the same shape as the rules path.
             let parser_handle = tokio::spawn({
+                let parse_shutdown = expectations.shutdown_flag.clone();
                 let file_path = config.discogs_root.join(file_name);
                 let parse_span = telemetry::parse_span();
                 async move {
-                    let parser = XmlParser::new(data_type, parse_sender);
+                    let parser = XmlParser::new(data_type, parse_sender).with_shutdown(parse_shutdown);
                     let parser = if quiet { parser.quiet() } else { parser };
                     parser.parse_file(&file_path).await
                 }
@@ -1013,10 +1037,15 @@ pub async fn process_file(
                 async move { message_publisher(batch_receiver, mq, data_type, state).await }.instrument(span)
             });
 
-            let summary = parser_handle.await??;
-            normalizer_handle.await??;
-            batcher_handle.await??;
-            publisher_handle.await??;
+            // Join every stage before looking at any result, parser first. A parser that
+            // stopped on a shutdown must not return while the batcher has yet to save the
+            // marker and the publisher has yet to send what was read.
+            let (parser_result, normalizer_result, batcher_result, publisher_result) =
+                tokio::try_join!(parser_handle, normalizer_handle, batcher_handle, publisher_handle)?;
+            let summary = parser_result?;
+            normalizer_result?;
+            batcher_result?;
+            publisher_result?;
 
             (summary, 0)
         };

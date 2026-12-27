@@ -8,7 +8,7 @@
     "name": "groovemap.catalog-events",
     "version": 1,
     "schema": "../../catalog-events/v1/schemas/event.schema.json",
-    "schema_sha256": "786bc742355cb870281737ffae10b1d72bf89fb168d0a6e5097063226753f6ea"
+    "schema_sha256": "28600e2a8f4c5ecc975b1b8cb37a3f5d8a13d5d16632a27a02bd3b1a8a09b273"
   },
   "input": {
     "path": "discogs_20000101_releases.xml.gz",

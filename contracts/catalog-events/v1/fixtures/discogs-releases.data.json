@@ -45,7 +45,7 @@
       "roles": []
     }
   },
-  "dump_version": "contract-fixture",
+  "dump_version": "20000101",
   "formats": [
     {
       "descriptions": {
@@ -122,7 +122,7 @@
       "catno": "PB 41447",
       "entity_type": "1",
       "entity_type_name": "Label",
-      "id": 895,
+      "id": "895",
       "name": "Contract Label"
     }
   ],

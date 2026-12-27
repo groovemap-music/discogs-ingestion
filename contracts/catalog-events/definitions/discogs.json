@@ -3,7 +3,7 @@
     "graphinator",
     "tableinator"
   ],
-  "fixture_dump_version": "contract-fixture",
+  "fixture_dump_version": "20000101",
   "fixture_payloads": {
     "artists": {
       "name": "Contract Artist"
@@ -80,7 +80,7 @@
           "catno": "PB 41447",
           "entity_type": "1",
           "entity_type_name": "Label",
-          "id": 895
+          "id": "895"
         }
       ],
       "identifiers": {

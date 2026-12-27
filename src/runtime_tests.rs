@@ -960,3 +960,25 @@ fn test_check_schedule_retry_never_exceeds_interval() {
     }
     assert_eq!(schedule.next_wait(), short);
 }
+
+/// A listing or download that hangs must not outlast the one SIGTERM a container stop sends.
+#[tokio::test]
+async fn test_until_shutdown_gives_up_a_hanging_step_once_the_flag_is_set() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let setter = {
+        let flag = flag.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(true, Ordering::SeqCst);
+        })
+    };
+    let stopped = tokio::time::timeout(Duration::from_secs(5), until_shutdown(&flag, std::future::pending::<()>())).await;
+    setter.await.unwrap();
+    assert_eq!(stopped.expect("must return once the flag is set"), None);
+}
+
+#[tokio::test]
+async fn test_until_shutdown_returns_the_result_of_a_step_that_finishes() {
+    let flag = AtomicBool::new(false);
+    assert_eq!(until_shutdown(&flag, async { 7 }).await, Some(7));
+}
