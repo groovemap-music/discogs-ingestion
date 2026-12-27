@@ -1066,8 +1066,6 @@ dependencies = [
  "config",
  "criterion",
  "discogs-ingestion",
- "encoding_rs",
- "encoding_rs_io",
  "flate2",
  "futures",
  "hex",

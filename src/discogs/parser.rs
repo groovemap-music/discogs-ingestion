@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail};
-use encoding_rs_io::DecodeReaderBytesBuilder;
 use flate2::read::MultiGzDecoder;
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
@@ -7,27 +6,122 @@ use serde_json::{Map, Value};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 
+use super::utf8::{Replacements, Utf8Sanitizer};
 use crate::types::{DataMessage, DataType};
 
 /// How many malformed records [`XmlParser::parse_file`] names by position, and logs one by
 /// one with their cause. A corrupt dump can hold millions of them; the count covers all of
-/// them, but only this many are named, so the log and the state marker stay bounded.
+/// them, but only this many are named, so the log and the state marker stay bounded. The
+/// same bound applies to each of the other kinds of record the summary counts.
 pub const MALFORMED_RECORD_SAMPLE: usize = 5;
+
+/// How often, in records, a check pass (no receiver) lets other tasks run and looks at the
+/// shutdown flag. With nobody to send to, nothing else would make the pass yield.
+const CHECK_YIELD_INTERVAL: u64 = 256;
+
+/// The release of the parser, recorded with every file check in the state marker. A check
+/// recorded by another release is not reused: a parser fix must be able to read a refused
+/// file again.
+pub const PARSER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A parse failure that is a property of the file's bytes: the same bytes read by the same
+/// parser fail the same way every time, so retrying cannot help. Truncated or corrupt gzip,
+/// the wrong root element, a root that never closes, XML broken outside the root, and a
+/// dump without records are all of this kind. A file that cannot be opened, or a read that
+/// fails in the disk, is not.
+///
+/// It is attached as the error's context, so test for it with [`is_file_defect`].
+#[derive(Debug)]
+pub struct FileDefect(pub String);
+
+impl std::fmt::Display for FileDefect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FileDefect {}
+
+/// Whether `error` is a [`FileDefect`]: a failure the file's bytes alone decide.
+pub fn is_file_defect(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<FileDefect>().is_some()
+}
+
+fn defect(message: String) -> anyhow::Error {
+    anyhow::Error::new(FileDefect(message))
+}
 
 /// What [`XmlParser::parse_file`] did with one dump file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParseSummary {
-    /// Records parsed and sent downstream.
+    /// Records parsed and sent downstream (or, in a check pass, that would have been).
     pub records: u64,
     /// Records dropped because they held an XML error, and so never sent. One per record,
-    /// however many errors it held.
+    /// however many errors it held. Only these count towards `DISCOGS_MAX_MALFORMED_RECORDS`.
     pub malformed_records: u64,
     /// Where the reader reported the first [`MALFORMED_RECORD_SAMPLE`] malformed records, as
     /// positions in the decompressed stream, for finding them in the dump.
     pub first_malformed_positions: Vec<u64>,
+    /// Record elements that held no fields at all (`<artist/>`, `<artist></artist>`,
+    /// `<artist>just text</artist>`): well-formed XML with nothing to publish, so dropped.
+    pub empty_records: u64,
+    /// Where the first [`MALFORMED_RECORD_SAMPLE`] empty records start.
+    pub first_empty_positions: Vec<u64>,
+    /// Records with no id (no `id` attribute and no `<id>` child, or an empty one), dropped:
+    /// a consumer keys every record by its id, so they cannot be published.
+    pub records_without_id: u64,
+    /// Where the first [`MALFORMED_RECORD_SAMPLE`] records without an id start.
+    pub first_without_id_positions: Vec<u64>,
+    /// Published records in which invalid UTF-8 bytes were replaced by U+FFFD. They are not
+    /// lost, but their text is damaged.
+    pub records_with_replaced_bytes: u64,
+    /// Where the first [`MALFORMED_RECORD_SAMPLE`] records with replaced bytes start.
+    pub first_replaced_positions: Vec<u64>,
+}
+
+impl ParseSummary {
+    /// The file's records that were not published because of what they hold: malformed,
+    /// empty, or without an id.
+    pub fn dropped_records(&self) -> u64 {
+        self.malformed_records + self.empty_records + self.records_without_id
+    }
+
+    /// Every record the file holds, published or dropped: what a manifest's count declares.
+    pub fn records_in_file(&self) -> u64 {
+        self.records + self.dropped_records()
+    }
+}
+
+/// A count of one kind of record, with the positions of the first few.
+#[derive(Debug, Default)]
+struct RecordTally {
+    count: u64,
+    first_positions: Vec<u64>,
+}
+
+impl RecordTally {
+    /// Count a record at `position`; true when it is one of the first few, to be logged.
+    fn note(&mut self, position: u64) -> bool {
+        self.count += 1;
+        let sampled = self.first_positions.len() < MALFORMED_RECORD_SAMPLE;
+        if sampled {
+            self.first_positions.push(position);
+        }
+        sampled
+    }
+}
+
+/// The kinds of record other than XML-malformed ones that a parse counts.
+#[derive(Debug, Default)]
+struct RecordTallies {
+    empty: RecordTally,
+    without_id: RecordTally,
+    replaced: RecordTally,
 }
 
 /// The names of the elements open at the reader's position, outermost first.
@@ -92,20 +186,35 @@ struct MalformedRecords<'a> {
     /// The current record has already been dropped and counted; cleared when the next
     /// record starts.
     skipping: bool,
+    /// Log samples and record telemetry. Off for a pass whose records were already reported
+    /// by the check pass before it, so each is reported once.
+    report: bool,
 }
 
 impl<'a> MalformedRecords<'a> {
-    fn new(file_path: &'a Path, target_element: &'static str) -> Self {
-        Self { file_path, target_element, count: 0, first_positions: Vec::new(), skipping: false }
+    fn new(file_path: &'a Path, target_element: &'static str, report: bool) -> Self {
+        Self { file_path, target_element, count: 0, first_positions: Vec::new(), skipping: false, report }
     }
 
-    fn summary(self, records: u64) -> ParseSummary {
-        ParseSummary { records, malformed_records: self.count, first_malformed_positions: self.first_positions }
+    fn summary(self, records: u64, tallies: RecordTallies) -> ParseSummary {
+        ParseSummary {
+            records,
+            malformed_records: self.count,
+            first_malformed_positions: self.first_positions,
+            empty_records: tallies.empty.count,
+            first_empty_positions: tallies.empty.first_positions,
+            records_without_id: tallies.without_id.count,
+            first_without_id_positions: tallies.without_id.first_positions,
+            records_with_replaced_bytes: tallies.replaced.count,
+            first_replaced_positions: tallies.replaced.first_positions,
+        }
     }
 
     /// Drop the record being parsed because of `reason`.
     fn skip(&mut self, position: u64, reason: &dyn std::fmt::Display) {
-        crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+        if self.report {
+            crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+        }
         if self.skipping {
             debug!("⏭️ Further XML error at position {} in a record already skipped: {}", position, reason);
             return;
@@ -114,6 +223,8 @@ impl<'a> MalformedRecords<'a> {
         self.count += 1;
         if self.first_positions.len() < MALFORMED_RECORD_SAMPLE {
             self.first_positions.push(position);
+        }
+        if self.report && self.first_positions.len() == self.count as usize {
             warn!(
                 "⚠️ Skipping malformed XML record #{} at position {} of {:?}, resyncing on the next <{}> directly inside the root: {}",
                 self.count, position, self.file_path, self.target_element, reason
@@ -222,17 +333,123 @@ impl ElementContext {
 
 pub struct XmlParser {
     data_type: DataType,
-    sender: mpsc::Sender<DataMessage>,
+    /// Where records go. `None` for a check pass, which reads the whole file and sends nothing.
+    sender: Option<mpsc::Sender<DataMessage>>,
     capture_raw_xml: bool,
+    /// Log the first few records of each kind and record parse telemetry. See [`Self::quiet`].
+    report: bool,
+    /// Stop a check pass early when this is set.
+    shutdown: Option<Arc<AtomicBool>>,
 }
 
 impl XmlParser {
     pub fn new(data_type: DataType, sender: mpsc::Sender<DataMessage>) -> Self {
-        Self { data_type, sender, capture_raw_xml: false }
+        Self::with_options(data_type, sender, false)
     }
 
     pub fn with_options(data_type: DataType, sender: mpsc::Sender<DataMessage>, capture_raw_xml: bool) -> Self {
-        Self { data_type, sender, capture_raw_xml }
+        Self { data_type, sender: Some(sender), capture_raw_xml, report: true, shutdown: None }
+    }
+
+    /// A parser that reads a whole file and publishes nothing: the check a file must pass
+    /// before any of its records is published. It yields to other tasks as it goes, and
+    /// stops with an error once `shutdown` is set.
+    pub fn checker(data_type: DataType, shutdown: Option<Arc<AtomicBool>>) -> Self {
+        Self { data_type, sender: None, capture_raw_xml: false, report: true, shutdown }
+    }
+
+    /// Do not log the first few records of each kind, nor count them in telemetry: a check
+    /// pass over the same bytes already did.
+    pub fn quiet(mut self) -> Self {
+        self.report = false;
+        self
+    }
+
+    /// Send one finished record, or count it as dropped. `start..end` is where it lies in the
+    /// decompressed stream. Returns false when the receiver is gone.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_record(
+        &self,
+        record: Value,
+        target_element: &str,
+        start: u64,
+        end: u64,
+        file_path: &Path,
+        replacements: &Replacements,
+        tallies: &mut RecordTallies,
+        record_count: &mut u64,
+    ) -> Result<bool> {
+        let replaced = replacements.take_before(start, end);
+        let Value::Object(mut obj) = record else {
+            if tallies.empty.note(start) && self.report {
+                warn!(
+                    "⚠️ Dropping <{}> record #{} at position {} of {:?}: it holds no fields",
+                    target_element, tallies.empty.count, start, file_path
+                );
+            }
+            if self.report {
+                crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+            }
+            return Ok(true);
+        };
+        // The id: the `id` attribute (releases, masters) or the `<id>` child (artists, labels).
+        let id = obj
+            .get("@id")
+            .or_else(|| obj.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let Some(id) = id else {
+            if tallies.without_id.note(start) && self.report {
+                warn!(
+                    "⚠️ Dropping <{}> record #{} at position {} of {:?}: it has no id, so no consumer could key it",
+                    target_element, tallies.without_id.count, start, file_path
+                );
+            }
+            if self.report {
+                crate::telemetry::record_error(crate::telemetry::Stage::Parse);
+            }
+            return Ok(true);
+        };
+        if replaced > 0 && tallies.replaced.note(start) && self.report {
+            warn!(
+                "⚠️ <{}> record {} at position {} of {:?} held {} invalid UTF-8 sequence(s), published with U+FFFD in their place",
+                target_element, id, start, file_path, replaced
+            );
+        }
+
+        if self.shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            bail!("Stopped reading {file_path:?} after {record_count} records: shutdown requested");
+        }
+        let Some(sender) = &self.sender else {
+            *record_count += 1;
+            if record_count.is_multiple_of(CHECK_YIELD_INTERVAL) {
+                tokio::task::yield_now().await;
+            }
+            return Ok(true);
+        };
+
+        // For releases/masters with an @id attribute, the old pyextractor added a synthetic
+        // "id" field alongside @id; drop any such child so the attribute is the one id.
+        // Artists and labels carry theirs as an <id> child (no @id), kept here as record data.
+        // Either way the normalized record holds `id`, and the hash covers it;
+        // DataMessage's serializer writes it once, in the envelope.
+        if obj.contains_key("@id") {
+            obj.remove("id");
+        }
+        let data = Value::Object(obj);
+        let raw_xml = self.capture_raw_xml.then(|| reconstruct_xml(target_element, &data));
+        let message = DataMessage { id, sha256: String::new(), dump_version: String::new(), data, raw_xml };
+        if sender.send(message).await.is_err() {
+            warn!("⚠️ Receiver dropped, stopping parsing");
+            return Ok(false);
+        }
+        *record_count += 1;
+        if record_count.is_multiple_of(1000) {
+            debug!("📊 Parsed {} {} records", record_count, self.data_type);
+        }
+        Ok(true)
     }
 
     /// Parse a gzipped Discogs dump and send each record to the pipeline.
@@ -252,6 +469,14 @@ impl XmlParser {
     /// does not mean nothing was lost: whether the count fails the file is the caller's
     /// policy, not the parser's.
     ///
+    /// A well-formed record element with nothing to publish is dropped and counted too: one
+    /// with no fields ([`ParseSummary::empty_records`]) or no id
+    /// ([`ParseSummary::records_without_id`]). A record whose text needed invalid UTF-8
+    /// bytes replaced is published and counted ([`ParseSummary::records_with_replaced_bytes`]).
+    /// The first few of each kind are logged at `warn`.
+    ///
+    /// A failure the file's bytes alone decide carries a [`FileDefect`].
+    ///
     /// The one early `Ok` is a dropped receiver: a downstream stage stopped, and that
     /// stage's own error is what fails the file.
     pub async fn parse_file(&self, file_path: &Path) -> Result<ParseSummary> {
@@ -269,9 +494,11 @@ impl XmlParser {
         // `cat a.gz b.gz`), and `GzDecoder` stops silently after the first one.
         let decoder = MultiGzDecoder::new(counted);
         // quick-xml 0.42 validates UTF-8 while reading and permanently ends the reader
-        // after an encoding error. Normalize the decompressed stream first so malformed
-        // source bytes remain visible as U+FFFD without buffering multi-GB dumps in memory.
-        let utf8_reader = DecodeReaderBytesBuilder::new().encoding(Some(encoding_rs::UTF_8)).build(decoder);
+        // after an encoding error. Clean the decompressed stream first so malformed source
+        // bytes remain visible as U+FFFD without buffering multi-GB dumps in memory, and
+        // learn where each replacement landed, to count the records it damaged.
+        let replacements = Arc::new(Replacements::default());
+        let utf8_reader = Utf8Sanitizer::new(decoder, replacements.clone());
         let buf_reader = BufReader::new(utf8_reader);
 
         let mut reader = Reader::from_reader(buf_reader);
@@ -309,8 +536,11 @@ impl XmlParser {
         // Per-record fault isolation state: a malformed record is dropped, and parsing
         // resumes at the next `<target_element>` directly inside the root instead of
         // aborting the file.
-        let mut malformed = MalformedRecords::new(file_path, target_element);
+        let mut malformed = MalformedRecords::new(file_path, target_element, self.report);
+        let mut tallies = RecordTallies::default();
         let mut last_error_position = u64::MAX;
+        // Where the record being read starts in the decompressed stream.
+        let mut record_start = 0u64;
 
         // Whole-document state: the dump's root element must open, with the name this
         // data type's dump uses, and close again before end of input.
@@ -318,18 +548,28 @@ impl XmlParser {
         let mut root_closed = false;
 
         loop {
+            let event_start = reader.buffer_position();
             let event = match reader.read_event_into(&mut buf) {
                 Ok(event) => event,
                 Err(quick_xml::Error::Io(e)) => {
                     // The file or the gzip stream failed: truncated download, bad or missing
                     // CRC trailer, not gzip at all. No record after this point can be read,
-                    // so this is never a skippable "malformed record".
+                    // so this is never a skippable "malformed record". gzip reports bad bytes
+                    // as these kinds; any other kind is the disk, not the file.
                     crate::telemetry::record_error(crate::telemetry::Stage::Parse);
                     let position = reader.buffer_position();
                     error!("❌ I/O error reading {:?} at decompressed position {} after {} records: {:#}", file_path, position, record_count, e);
-                    return Err(anyhow::Error::new(quick_xml::Error::Io(e))).context(format!(
+                    let in_bytes =
+                        matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput);
+                    let message = format!(
                         "Failed to read {file_path:?} at decompressed position {position} after {record_count} records (truncated or corrupt gzip?)"
-                    ));
+                    );
+                    let error = anyhow::Error::new(quick_xml::Error::Io(e));
+                    return Err(if in_bytes {
+                        error.context(FileDefect(message))
+                    } else {
+                        error.context(message)
+                    });
                 }
                 Err(e) if !root_opened || root_closed => {
                     // Outside the root element there is no record to skip and nothing to
@@ -337,7 +577,8 @@ impl XmlParser {
                     crate::telemetry::record_error(crate::telemetry::Stage::Parse);
                     let position = reader.buffer_position();
                     error!("❌ XML error outside the <{}> root element of {:?} at position {}: {:#}", root_element, file_path, position, e);
-                    return Err(e).context(format!("XML error outside the <{root_element}> root element of {file_path:?} at position {position}"));
+                    return Err(e)
+                        .context(FileDefect(format!("XML error outside the <{root_element}> root element of {file_path:?} at position {position}")));
                 }
                 Err(e) => {
                     // Any other reader error inside the root. Mismatched end tags never get
@@ -352,7 +593,7 @@ impl XmlParser {
                     if position == last_error_position {
                         crate::telemetry::record_error(crate::telemetry::Stage::Parse);
                         error!("❌ Unrecoverable XML error at position {} (no forward progress): {:#}", position, e);
-                        return Err(e).context(format!("Unrecoverable XML parse error at position {position}"));
+                        return Err(e).context(FileDefect(format!("Unrecoverable XML parse error at position {position}")));
                     }
                     last_error_position = position;
 
@@ -385,6 +626,7 @@ impl XmlParser {
                         }
                         in_target_element = true;
                         element_stack.clear();
+                        record_start = event_start;
                     }
 
                     if in_target_element {
@@ -411,20 +653,12 @@ impl XmlParser {
 
                         // Send immediately since it's self-closing
                         let record = ElementContext::with_attributes(&e).into_value();
-                        if let Value::Object(ref obj) = record {
-                            let id = obj.get("@id").or_else(|| obj.get("id")).and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-                            let raw_xml = if self.capture_raw_xml {
-                                Some(reconstruct_xml(target_element, &record))
-                            } else {
-                                None
-                            };
-                            let message = DataMessage { id, sha256: String::new(), dump_version: String::new(), data: record.clone(), raw_xml };
-
-                            if self.sender.send(message).await.is_err() {
-                                warn!("⚠️ Receiver dropped, stopping parsing");
-                                return Ok(malformed.summary(record_count));
-                            }
-                            record_count += 1;
+                        let end = reader.buffer_position();
+                        let sent = self
+                            .finish_record(record, target_element, event_start, end, file_path, &replacements, &mut tallies, &mut record_count)
+                            .await?;
+                        if !sent {
+                            return Ok(malformed.summary(record_count, tallies));
                         }
 
                         in_target_element = false;
@@ -448,9 +682,9 @@ impl XmlParser {
                         crate::telemetry::record_error(crate::telemetry::Stage::Parse);
                         let position = reader.buffer_position();
                         error!("❌ End tag </{}> outside the <{}> root element of {:?} at position {}", name, root_element, file_path, position);
-                        bail!(
+                        return Err(defect(format!(
                             "XML error outside the <{root_element}> root element of {file_path:?} at position {position}: end tag </{name}> closes nothing"
-                        );
+                        )));
                     }
 
                     match open.find(&name) {
@@ -500,39 +734,21 @@ impl XmlParser {
 
                         if name == target_element && depth == 2 {
                             // End of record, send it
-                            if let Value::Object(obj) = element_value {
-                                // Get ID - try @id first (attribute), then id (child element)
-                                let id = obj.get("@id").or_else(|| obj.get("id")).and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
-
-                                // For releases/masters with an @id attribute, the old pyextractor
-                                // added a synthetic "id" field alongside @id; drop any such child
-                                // so the attribute is the one id. Artists and labels carry theirs
-                                // as an <id> child (no @id), kept here as record data. Either way
-                                // the normalized record holds `id`, and the hash covers it;
-                                // DataMessage's serializer writes it once, in the envelope.
-                                let mut final_obj = obj;
-                                if final_obj.contains_key("@id") {
-                                    final_obj.remove("id");
-                                }
-
-                                let final_value = Value::Object(final_obj);
-                                let raw_xml = if self.capture_raw_xml {
-                                    Some(reconstruct_xml(target_element, &final_value))
-                                } else {
-                                    None
-                                };
-                                let message =
-                                    DataMessage { id: id.clone(), sha256: String::new(), dump_version: String::new(), data: final_value, raw_xml };
-
-                                if self.sender.send(message).await.is_err() {
-                                    warn!("⚠️ Receiver dropped, stopping parsing");
-                                    return Ok(malformed.summary(record_count));
-                                }
-
-                                record_count += 1;
-                                if record_count.is_multiple_of(1000) {
-                                    debug!("📊 Parsed {} {} records", record_count, self.data_type);
-                                }
+                            let end = reader.buffer_position();
+                            let sent = self
+                                .finish_record(
+                                    element_value,
+                                    target_element,
+                                    record_start,
+                                    end,
+                                    file_path,
+                                    &replacements,
+                                    &mut tallies,
+                                    &mut record_count,
+                                )
+                                .await?;
+                            if !sent {
+                                return Ok(malformed.summary(record_count, tallies));
                             }
 
                             in_target_element = false;
@@ -597,32 +813,59 @@ impl XmlParser {
         }
 
         let malformed_records = malformed.count;
-        if malformed_records > 0 {
-            warn!(
-                "⚠️ Skipped {} malformed XML record(s) while parsing {:?} ({} records parsed); first position(s): {:?}",
-                malformed_records, file_path, record_count, malformed.first_positions
-            );
+        if self.report {
+            if malformed_records > 0 {
+                warn!(
+                    "⚠️ Skipped {} malformed XML record(s) while parsing {:?} ({} records parsed); first position(s): {:?}",
+                    malformed_records, file_path, record_count, malformed.first_positions
+                );
+            }
+            if tallies.empty.count > 0 || tallies.without_id.count > 0 {
+                warn!(
+                    "⚠️ Dropped {} <{}> record(s) with no fields (first at {:?}) and {} with no id (first at {:?}) while parsing {:?}",
+                    tallies.empty.count,
+                    target_element,
+                    tallies.empty.first_positions,
+                    tallies.without_id.count,
+                    tallies.without_id.first_positions,
+                    file_path
+                );
+            }
+            if tallies.replaced.count > 0 {
+                warn!(
+                    "⚠️ {} record(s) of {:?} held invalid UTF-8, published with U+FFFD in its place ({} replacement(s) in the file); first at {:?}",
+                    tallies.replaced.count,
+                    file_path,
+                    replacements.total(),
+                    tallies.replaced.first_positions
+                );
+            }
         }
 
         // End of input is only success when it ends a whole dump.
         if !root_opened {
             crate::telemetry::record_error(crate::telemetry::Stage::Parse);
             error!("❌ {:?} has no <{}> root element: not a Discogs {} dump", file_path, root_element, self.data_type);
-            bail!("{file_path:?} is not a Discogs {} dump: no <{root_element}> root element found", self.data_type);
+            return Err(defect(format!("{file_path:?} is not a Discogs {} dump: no <{root_element}> root element found", self.data_type)));
         }
         if !root_closed {
             crate::telemetry::record_error(crate::telemetry::Stage::Parse);
             error!("❌ {:?} ended before </{}> after {} records: the dump is truncated", file_path, root_element, record_count);
-            bail!("{file_path:?} ended before its <{root_element}> root element closed, after {record_count} records: the dump is truncated");
+            return Err(defect(format!(
+                "{file_path:?} ended before its <{root_element}> root element closed, after {record_count} records: the dump is truncated"
+            )));
         }
         if record_count == 0 {
             crate::telemetry::record_error(crate::telemetry::Stage::Parse);
             error!("❌ {:?} contains no <{}> records", file_path, target_element);
-            bail!("{file_path:?} contains no <{target_element}> records ({malformed_records} malformed record(s) skipped)");
+            return Err(defect(format!(
+                "{file_path:?} contains no <{target_element}> records ({malformed_records} malformed record(s) skipped, {} with no fields, {} with no id)",
+                tallies.empty.count, tallies.without_id.count
+            )));
         }
 
         debug!("✅ Finished parsing {} records from {:?} ({} malformed record(s) skipped)", record_count, file_path, malformed_records);
-        Ok(malformed.summary(record_count))
+        Ok(malformed.summary(record_count, tallies))
     }
 }
 
@@ -635,12 +878,12 @@ fn check_root(found: &str, root_element: &str, root_closed: bool, file_path: &Pa
     if root_closed {
         crate::telemetry::record_error(crate::telemetry::Stage::Parse);
         error!("❌ {:?} has a second top-level element <{}> after </{}>", file_path, found, root_element);
-        bail!("{file_path:?} has a second top-level element <{found}> after its <{root_element}> root element closed");
+        return Err(defect(format!("{file_path:?} has a second top-level element <{found}> after its <{root_element}> root element closed")));
     }
     if found != root_element {
         crate::telemetry::record_error(crate::telemetry::Stage::Parse);
         error!("❌ {:?} has root element <{}>, expected <{}>", file_path, found, root_element);
-        bail!("{file_path:?} is not the expected dump: root element is <{found}>, expected <{root_element}>");
+        return Err(defect(format!("{file_path:?} is not the expected dump: root element is <{found}>, expected <{root_element}>")));
     }
     Ok(())
 }

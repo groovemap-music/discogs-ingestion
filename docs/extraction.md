@@ -77,7 +77,8 @@ checksums were recorded cannot be compared, and its version is skipped with a wa
 ## Whole-file parsing
 
 The parser counts a dump as read only when the whole file was read. It fails the file,
-so no `file_complete` is sent and the state marker does not mark it Completed, when:
+so no record and no `file_complete` is sent and the state marker does not mark it
+Completed, when:
 
 - reading the file or the gzip stream fails: a truncated download, a missing or bad CRC
   trailer, or bytes that are not gzip
@@ -88,6 +89,10 @@ so no `file_complete` is sent and the state marker does not mark it Completed, w
 - an XML error falls outside the root element, or a second top-level element follows it
 - the dump yields no records
 
+These failures, the malformed-record limit and a manifest's declared count are all
+checked before any record of the file is published (see
+[Checked before publishing](#checked-before-publishing)).
+
 Gzip files with several members (from `pigz` or `cat a.gz b.gz`) are read to the end.
 Inside the root element, a malformed record is dropped whole, and parsing resumes at the
 next record directly inside the root element. Elements with the record's name nested
@@ -95,6 +100,59 @@ inside it, such as a label's `<sublabels><label>`, are never taken for records. 
 that matches no open element is read as the end of the innermost one, but it never ends
 the root element: only the root's own end tag (`</artists>`, `</labels>` and so on) does
 that.
+
+## Checked before publishing
+
+Every file is read twice. The first read, the check, parses the whole file and publishes
+nothing. Only if it passes is the file read again and published. It passes when the whole
+dump was read (see [Whole-file parsing](#whole-file-parsing)), its malformed records are
+within `DISCOGS_MAX_MALFORMED_RECORDS`, and, for a local manifest, its records add up to the
+declared count. A file that fails the check publishes nothing at all: before this, a file
+that failed at the end had already published every good record, and every retry published
+them again.
+
+While a file is being checked, `GET /health` lists it under `checking_files`, and the log
+says `Checking <file> end to end before publishing any of it` and, when done, how long it
+took and what it found. The check stops at a shutdown signal, and it lets other tasks run as
+it goes, so `/health` keeps answering.
+
+**What the check adds.** Measured on an Apple M1 Pro with a release build, on a generated
+releases dump of 120,000 records (356 MB of XML, 74 MB gzip, no real data): the check took
+3.7 s, about 95 MB of XML per second or 32,000 releases per second; gzip alone took 0.5 s of
+that. For a full releases dump, take its decompressed size: at roughly 80 GB of XML
+(about 11 GB gzip and some 18 million releases, figures from memory and unverified) the
+check adds about 14 minutes (80,000 MB at 95 MB/s), or about 9 minutes going by record
+count. The other three dumps are a few hundred MB of gzip each and add seconds to a minute
+or two. A slower host takes longer in proportion. To repeat the measurement, time
+`XmlParser::checker` over a generated dump with `cargo build --release`.
+
+**A refused file is remembered.** The check's result depends only on the file's bytes and on
+the parser, so it is recorded in the [state marker](state-marker-system.md) under
+`processing_phase.file_checks`, against the file's verified SHA-256 and the release that
+checked it. While both are unchanged:
+
+- a refused file is refused again without being read, so retries and restarts cost nothing
+  and publish nothing. The log says `Refusing ... again without reading it`, `/health`
+  answers `503` and lists the file under `refused_files` with the reason, and
+  `processing_phase.progress_by_file` shows the file as `failed`. The reason is added to
+  `processing_phase.errors` once, not on every retry;
+- a file that passed is not checked again when a later step fails (a broker error, a
+  restart part-way through publishing), and only the publishing read runs.
+
+The limit and the declared count are applied to the recorded counts on every run, so raising
+`DISCOGS_MAX_MALFORMED_RECORDS` takes effect at the next run without reading the file again.
+The file is read again when:
+
+- its bytes change: Discogs re-uploads it, or it is downloaded again with other bytes;
+- an operator calls `POST /trigger` (with or without `force_reprocess`): a triggered run
+  forgets every recorded check and reads every file it processes in full. The retries of a
+  failed trigger do not;
+- another release of discogs-ingestion runs (a recorded check names the release that made
+  it), so a parser fix reads a refused file again.
+
+A failure that does not come from the bytes is never recorded: a file that cannot be opened,
+a disk read error, a shutdown during the check. Neither is a check of a file whose checksum
+was not verified; that file is checked again on every run.
 
 ## Malformed records
 
@@ -117,14 +175,44 @@ the count and those positions. The count is also reported:
   [event contract](../contracts/catalog-events/README.md)).
 
 A file with more malformed records than `DISCOGS_MAX_MALFORMED_RECORDS` (default `0`)
-fails. It publishes no `file_complete`, is not marked Completed, records the reason in
-`processing_phase.errors`, and the version publishes no `extraction_complete`, so the run
-reports failure. This matters because consumers purge the rows an extraction did not
-refresh once `extraction_complete` arrives: a dropped record would otherwise become a
-deleted row downstream. Raise the limit only after deciding those records may be lost; the
-count is still published with the completion events. For the same reason
-`extraction_complete` is never sent with a zero or missing count for a type it covers;
-that run fails instead, and reprocessing the version with `force_reprocess` repairs it.
+is refused by its check, so none of its records is published. It publishes no
+`file_complete`, is not marked Completed, records the reason in `processing_phase.errors`,
+and the version publishes no `extraction_complete`, so the run reports failure. This
+matters because consumers purge the rows an extraction did not refresh once
+`extraction_complete` arrives: a dropped record would otherwise become a deleted row
+downstream. Raise the limit only after deciding those records may be lost; the count is
+still published with the completion events. For the same reason `extraction_complete` is
+never sent with a zero or missing count for a type it covers; that run fails instead, and
+reprocessing the version with `force_reprocess` repairs it.
+
+## Empty records, records without an id, and replaced bytes
+
+Three more kinds of record are counted, logged and reported apart from malformed records:
+
+- **Empty records**: a record element with no fields at all (`<artist/>`,
+  `<artist></artist>`, `<artist>just text</artist>`). Dropped: there is nothing to publish.
+- **Records without an id**: no `id` attribute (releases, masters) and no `<id>` child
+  (artists, labels), or an empty one. Dropped: consumers key every record by its id, and
+  before this every such record was published under the one id `unknown`, each overwriting
+  the last.
+- **Records with replaced bytes**: a record whose text held bytes that are not valid UTF-8.
+  They are replaced by U+FFFD and the record **is published**: a damaged character in a
+  text field is not a lost record. A U+FFFD that is in the dump itself is not counted.
+
+The first five of each kind are logged at `warning` with their decompressed byte position,
+and a `warning` summary gives the counts. They are reported in the state marker per file as
+`empty_records`, `records_without_id` and `records_with_replaced_bytes`, on `GET /health` as
+the objects of the same names (per entity and in total), and on `GET /metrics` as
+`empty_records_total`, `records_without_id_total` and `records_with_replaced_bytes_total`.
+The dropped ones also count in `skipped_lines` and `skipped_line_counts`, since they are
+records of the file that were not sent, and as present in the file for a declared count.
+
+None of the three counts against `DISCOGS_MAX_MALFORMED_RECORDS`, and none refuses a file
+on its own. No real Discogs dump has been checked for them, and the limit defaults to `0`:
+counting them would refuse, on its first empty or id-less record, a dump that loads today.
+Dropping them refuses nothing, and a dump that loads today still loads. Watch the counts
+after a full load; if real dumps turn out never to hold them, counting them against the
+limit is a later decision.
 
 ## One-shot local smoke input
 

@@ -13,6 +13,7 @@ pub mod normalize;
 pub mod parser;
 pub mod retention;
 pub mod rules;
+pub mod utf8;
 
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -35,22 +36,52 @@ use crate::state_marker::{PhaseStatus, ProcessingDecision, StateMarker};
 use crate::telemetry;
 use crate::types::{DataMessage, DataType, ExtractionProgress, calculate_content_hash};
 
+use crate::state_marker::CheckedCounts;
+
 use self::downloader::{DataSource, Downloader};
-use self::parser::XmlParser;
+use self::parser::{PARSER_VERSION, ParseSummary, XmlParser, is_file_defect};
 use self::rules::{CompiledRulesConfig, FlaggedRecordWriter, QualityReport, Severity, apply_filters, evaluate_rules, should_skip_record};
 
+/// What started a run, beyond the dump it reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunRequest {
+    /// Start the version over with a fresh state marker.
+    pub force_reprocess: bool,
+    /// An operator asked for this run (`POST /trigger`). Every file it processes is read in
+    /// full again, even one whose bytes a recorded check refused.
+    pub operator_triggered: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn process_discogs_data(
     config: Arc<ExtractorConfig>,
     state: Arc<RwLock<ExtractorState>>,
     shutdown: Arc<tokio::sync::Notify>,
-    // Pollable shutdown flag (set by the loop's monitor task on SIGTERM/SIGINT). Checked between
-    // files so a signal delivered mid-run stops starting new files instead of being lost.
     shutdown_flag: Arc<AtomicBool>,
     force_reprocess: bool,
     downloader: &mut dyn DataSource,
     mq_factory: Arc<dyn MessageQueueFactory>,
     compiled_rules: Option<Arc<CompiledRulesConfig>>,
 ) -> Result<bool> {
+    let request = RunRequest { force_reprocess, operator_triggered: false };
+    process_discogs_run(config, state, shutdown, shutdown_flag, request, downloader, mq_factory, compiled_rules).await
+}
+
+/// [`process_discogs_data`], for a run started as `request` describes.
+#[allow(clippy::too_many_arguments)]
+pub async fn process_discogs_run(
+    config: Arc<ExtractorConfig>,
+    state: Arc<RwLock<ExtractorState>>,
+    shutdown: Arc<tokio::sync::Notify>,
+    // Pollable shutdown flag (set by the loop's monitor task on SIGTERM/SIGINT). Checked between
+    // files so a signal delivered mid-run stops starting new files instead of being lost.
+    shutdown_flag: Arc<AtomicBool>,
+    request: RunRequest,
+    downloader: &mut dyn DataSource,
+    mq_factory: Arc<dyn MessageQueueFactory>,
+    compiled_rules: Option<Arc<CompiledRulesConfig>>,
+) -> Result<bool> {
+    let force_reprocess = request.force_reprocess;
     // Record extraction start time for consumer cleanup coordination
     let extraction_started_at = chrono::Utc::now();
 
@@ -70,6 +101,11 @@ pub async fn process_discogs_data(
         s.active_connections.clear();
         s.error_count = 0;
         s.malformed_records = ExtractionProgress::default();
+        s.empty_records = ExtractionProgress::default();
+        s.records_without_id = ExtractionProgress::default();
+        s.records_with_replaced_bytes = ExtractionProgress::default();
+        s.checking_files.clear();
+        s.refused_files.clear();
         s.extraction_status = ExtractionStatus::Running;
     }
 
@@ -116,6 +152,16 @@ pub async fn process_discogs_data(
     } else {
         StateMarker::load(&marker_path).await?.unwrap_or_else(|| StateMarker::new(version.clone()))
     };
+
+    // An operator's trigger reads every file again, including one a recorded check refused:
+    // the operator may have fixed what the check could not see, and it is the way to make a
+    // parser change that keeps its release number read a refused file again.
+    if request.operator_triggered {
+        let forgotten = state_marker.forget_file_checks();
+        if forgotten > 0 {
+            info!("🔄 Triggered run: forgetting {} recorded file check(s), so every file is read in full again", forgotten);
+        }
+    }
 
     // Check what to do based on state marker
     let decision = state_marker.should_process();
@@ -337,6 +383,7 @@ pub async fn process_discogs_data(
         let compiled_rules = compiled_rules.clone();
         let shutdown_flag = shutdown_flag.clone();
         let declared = declared_counts.get(&file).copied();
+        let check_shutdown = shutdown_flag.clone();
 
         let task: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async move {
             let _permit = semaphore.acquire().await?;
@@ -354,7 +401,8 @@ pub async fn process_discogs_data(
                 .await
                 .context("Failed to connect to message queue")?;
 
-            process_single_file_expecting(&file, config, state, state_marker_arc.clone(), marker_path.clone(), mq, compiled_rules, declared).await?;
+            let expectations = FileExpectations { declared_records: declared, shutdown_flag: Some(check_shutdown) };
+            process_file(&file, config, state, state_marker_arc.clone(), marker_path.clone(), mq, compiled_rules, expectations).await?;
 
             info!("✅ Completed processing: {}", file);
             Ok(())
@@ -587,27 +635,183 @@ pub async fn process_single_file(
     process_single_file_expecting(file_name, config, state, state_marker, marker_path, mq, compiled_rules, None).await
 }
 
-/// The mismatch message when a file's parsed record count differs from its manifest's declared
+/// The mismatch message when a file's record count differs from its manifest's declared
 /// count, or `None` when they agree.
 ///
 /// The declared count is the number of records in the dump file. A record the parser read is
 /// counted whether or not it was published afterwards: records dropped on purpose by the
 /// `DATA_QUALITY_RULES` skip rules still count as parsed (the parser counts them before the
-/// rules run), and a malformed record the parser had to drop counts as present in the file
-/// (the separate `DISCOGS_MAX_MALFORMED_RECORDS` limit governs those). So the check is
-/// `records + malformed_records == declared`.
-pub(crate) fn declared_count_mismatch(file_name: &str, declared: u64, summary: &parser::ParseSummary) -> Option<String> {
-    let parsed = summary.records + summary.malformed_records;
+/// rules run), and a record the parser had to drop (malformed, empty or without an id) counts
+/// as present in the file (the separate `DISCOGS_MAX_MALFORMED_RECORDS` limit governs
+/// malformed ones). So the check is `records + dropped == declared`.
+pub(crate) fn declared_count_mismatch(file_name: &str, declared: u64, counts: &CheckedCounts) -> Option<String> {
+    let parsed = counts.records_in_file();
     (parsed != declared).then(|| {
         format!(
-            "{file_name}: manifest declares {declared} record(s) but {parsed} were parsed ({} well-formed, {} malformed)",
-            summary.records, summary.malformed_records
+            "{file_name}: manifest declares {declared} record(s) but {parsed} were parsed ({} well-formed, {} malformed, {} with no fields, {} with no id)",
+            counts.records, counts.malformed_records, counts.empty_records, counts.records_without_id
         )
     })
 }
 
+/// The counts of a parse, as a file check records them.
+pub(crate) fn checked_counts(summary: &ParseSummary) -> CheckedCounts {
+    CheckedCounts {
+        records: summary.records,
+        malformed_records: summary.malformed_records,
+        empty_records: summary.empty_records,
+        records_without_id: summary.records_without_id,
+        records_with_replaced_bytes: summary.records_with_replaced_bytes,
+    }
+}
+
+/// Why a file whose whole content is `counts` must not be published, or `None` when it may.
+///
+/// Only malformed records count against `max_malformed_records`. Records with no fields or no
+/// id are dropped and reported, but never refuse a file on their own: no real dump has been
+/// checked for them, and under the default limit of 0 a single one would stop a dump that
+/// loads today. They still count as present in the file for the declared count.
+pub(crate) fn refusal_for_counts(file_name: &str, counts: &CheckedCounts, max_malformed_records: u64, declared: Option<u64>) -> Option<String> {
+    if counts.malformed_records > max_malformed_records {
+        return Some(format!(
+            "{file_name}: {} malformed record(s) skipped, more than DISCOGS_MAX_MALFORMED_RECORDS={max_malformed_records}",
+            counts.malformed_records
+        ));
+    }
+    declared.and_then(|declared| declared_count_mismatch(file_name, declared, counts))
+}
+
+/// What a file must match, besides its own content, before it is published.
+#[derive(Debug, Clone, Default)]
+pub struct FileExpectations {
+    /// The record count the input's manifest declares.
+    pub declared_records: Option<u64>,
+    /// Stops the check pass early when set (a shutdown).
+    pub shutdown_flag: Option<Arc<AtomicBool>>,
+}
+
+/// A file that passed its check, and whether it was read for it in this run.
+struct CheckedFile {
+    counts: CheckedCounts,
+    read_now: bool,
+}
+
+/// How an operator gets a refused file read again, for the log line that refuses it.
+const REREAD_HINT: &str = "It is read again when its bytes change (a new download), on POST /trigger, on a forced reprocess, or under another \
+                           release of discogs-ingestion; DISCOGS_MAX_MALFORMED_RECORDS and a manifest's declared count are applied to the \
+                           recorded counts on every run";
+
+/// Read `file_name` end to end without publishing any of it, and refuse it unless the whole
+/// file passes: root element, gzip trailer, malformed-record limit and declared count.
+///
+/// The result is recorded in the state marker against the file's checksum and the parser's
+/// release, and reused while both are unchanged: a refused file is refused again without
+/// being read, and a file that passed is not checked twice (a resumed publish does not repeat
+/// the check). A failure that does not come from the bytes (the file cannot be opened, a
+/// shutdown) is not recorded, so the next run checks again.
+#[allow(clippy::too_many_arguments)]
+async fn check_before_publishing(
+    file_name: &str,
+    file_path: &Path,
+    data_type: DataType,
+    config: &ExtractorConfig,
+    state: &RwLock<ExtractorState>,
+    state_marker: &tokio::sync::Mutex<StateMarker>,
+    marker_path: &Path,
+    expectations: &FileExpectations,
+) -> Result<CheckedFile> {
+    let recorded = state_marker.lock().await.current_file_check(file_name, PARSER_VERSION).cloned();
+    let (counts, defect, summary, read_now) = match recorded {
+        Some(check) => {
+            info!(
+                "🔎 {} was checked on {} with these bytes (sha256 {}) by this release of the parser ({}); not reading it again",
+                file_name, check.checked_at, check.checksum, check.parser_version
+            );
+            (check.counts, check.defect, None, false)
+        }
+        None => {
+            state.write().await.checking_files.insert(file_name.to_string());
+            info!("🔎 Checking {} end to end before publishing any of it", file_name);
+            let started = Instant::now();
+            let result = XmlParser::checker(data_type, expectations.shutdown_flag.clone())
+                .parse_file(file_path)
+                .instrument(telemetry::parse_span())
+                .await;
+            state.write().await.checking_files.remove(file_name);
+            let (counts, defect, summary) = match result {
+                Ok(summary) => {
+                    info!(
+                        "🔎 Checked {} in {:.1?}: {} record(s), {} malformed, {} with no fields, {} with no id, {} with replaced bytes",
+                        file_name,
+                        started.elapsed(),
+                        summary.records,
+                        summary.malformed_records,
+                        summary.empty_records,
+                        summary.records_without_id,
+                        summary.records_with_replaced_bytes
+                    );
+                    (Some(checked_counts(&summary)), None, Some(summary))
+                }
+                Err(e) if is_file_defect(&e) => (None, Some(format!("{e:#}")), None),
+                Err(e) => return Err(e.context(format!("Failed to check {file_name} before publishing it"))),
+            };
+            let mut marker = state_marker.lock().await;
+            if !marker.record_file_check(file_name, PARSER_VERSION, counts, defect.clone()) {
+                warn!("⚠️ No verified checksum is recorded for {}, so this check cannot be reused and the file is checked again next run", file_name);
+            }
+            marker.save(marker_path).await?;
+            (counts, defect, summary, true)
+        }
+    };
+
+    let refusal = defect
+        .or_else(|| counts.and_then(|counts| refusal_for_counts(file_name, &counts, config.max_malformed_records, expectations.declared_records)));
+    let Some(reason) = refusal else {
+        let counts = counts.context("a file check that found no defect recorded no counts")?;
+        return Ok(CheckedFile { counts, read_now });
+    };
+
+    {
+        let mut marker = state_marker.lock().await;
+        marker.refuse_file(file_name, &reason, read_now);
+        if let Some(counts) = &counts {
+            let positions = match &summary {
+                Some(summary) => summary.first_malformed_positions.clone(),
+                None => marker.processing_phase.progress_by_file.get(file_name).map(|s| s.first_malformed_positions.clone()).unwrap_or_default(),
+            };
+            marker.record_malformed_records(file_name, counts.malformed_records, &positions);
+            marker.record_dropped_and_damaged(file_name, counts);
+        }
+        marker.save(marker_path).await?;
+    }
+    {
+        let mut s = state.write().await;
+        if let Some(counts) = &counts {
+            add_record_counts(&mut s, data_type, counts);
+        }
+        s.refused_files.insert(file_name.to_string(), reason.clone());
+    }
+    if read_now {
+        error!("❌ Refusing Discogs {} file {}, nothing of it was published: {}. {}", data_type, file_name, reason, REREAD_HINT);
+    } else {
+        error!(
+            "❌ Refusing Discogs {} file {} again without reading it, as its recorded check found: {}. {}",
+            data_type, file_name, reason, REREAD_HINT
+        );
+    }
+    anyhow::bail!("Refused {file_name}: {reason}")
+}
+
+/// Add a file's dropped and damaged records to this run's per-type counters.
+fn add_record_counts(s: &mut ExtractorState, data_type: DataType, counts: &CheckedCounts) {
+    s.malformed_records.add(data_type, counts.malformed_records);
+    s.empty_records.add(data_type, counts.empty_records);
+    s.records_without_id.add(data_type, counts.records_without_id);
+    s.records_with_replaced_bytes.add(data_type, counts.records_with_replaced_bytes);
+}
+
 /// [`process_single_file`], also checking the parsed record count against the count the input's
-/// manifest declared (`expected_records`) before the file is announced complete.
+/// manifest declared (`expected_records`) before any record is published.
 #[allow(clippy::too_many_arguments)]
 pub async fn process_single_file_expecting(
     file_name: &str,
@@ -619,20 +823,31 @@ pub async fn process_single_file_expecting(
     compiled_rules: Option<Arc<CompiledRulesConfig>>,
     expected_records: Option<u64>,
 ) -> Result<()> {
+    let expectations = FileExpectations { declared_records: expected_records, shutdown_flag: None };
+    process_file(file_name, config, state, state_marker, marker_path, mq, compiled_rules, expectations).await
+}
+
+/// Check one file end to end, then publish it: no record is published unless the whole file
+/// passed (see [`check_before_publishing`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn process_file(
+    file_name: &str,
+    config: Arc<ExtractorConfig>,
+    state: Arc<RwLock<ExtractorState>>,
+    state_marker: Arc<tokio::sync::Mutex<StateMarker>>,
+    marker_path: PathBuf,
+    mq: Arc<dyn MessagePublisher>,
+    compiled_rules: Option<Arc<CompiledRulesConfig>>,
+    expectations: FileExpectations,
+) -> Result<()> {
     // Extract data type from filename
     let data_type = extract_data_type(file_name).ok_or_else(|| anyhow::anyhow!("Invalid file format: {}", file_name))?;
 
     info!("🚀 Starting extraction of {} from {}", data_type, file_name);
 
-    // Mark file processing as started in state marker. The marker also names the run's dump
-    // version — the one `extraction_complete` broadcasts — which every record is stamped with.
-    let dump_version = {
-        let mut marker = state_marker.lock().await;
-        marker.start_file_processing(file_name);
-        marker.save(&marker_path).await?;
-        info!("📋 Started file processing in state marker: {}", file_name);
-        marker.current_version.clone()
-    };
+    // The marker names the run's dump version — the one `extraction_complete` broadcasts —
+    // which every record is stamped with.
+    let dump_version = state_marker.lock().await.current_version.clone();
 
     // The INTERNAL root span for this file's processing. `parse` and every
     // `publish {destination}` below hang off it, and it stays alive until the whole pipeline
@@ -654,6 +869,20 @@ pub async fn process_single_file_expecting(
     // both on any error, leaving a phantom active connection in /metrics until the next run's
     // state reset (periodic_check_days away) and tearing the broker connection down abruptly.
     let pipeline_result: Result<u64> = async {
+        // Nothing of the file is published before the whole file passed its check.
+        let file_path = config.discogs_root.join(file_name); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
+        let checked = check_before_publishing(file_name, &file_path, data_type, &config, &state, &state_marker, &marker_path, &expectations).await?;
+
+        // Mark file processing as started in state marker.
+        {
+            let mut marker = state_marker.lock().await;
+            marker.start_file_processing(file_name);
+            marker.save(&marker_path).await?;
+            info!("📋 Started file processing in state marker: {}", file_name);
+        }
+        // The check pass already logged this file's dropped and damaged records.
+        let quiet = checked.read_now;
+
         // Create channels for processing pipeline
         let (parse_sender, parse_receiver) = mpsc::channel::<DataMessage>(config.queue_size);
         let (batch_sender, batch_receiver) = mpsc::channel::<Vec<DataMessage>>(100);
@@ -700,6 +929,7 @@ pub async fn process_single_file_expecting(
                 let parse_span = telemetry::parse_span();
                 async move {
                     let parser = XmlParser::with_options(data_type, parse_sender, true);
+                    let parser = if quiet { parser.quiet() } else { parser };
                     parser.parse_file(&file_path).await
                 }
                 .instrument(parse_span)
@@ -740,6 +970,7 @@ pub async fn process_single_file_expecting(
                 let parse_span = telemetry::parse_span();
                 async move {
                     let parser = XmlParser::new(data_type, parse_sender);
+                    let parser = if quiet { parser.quiet() } else { parser };
                     parser.parse_file(&file_path).await
                 }
                 .instrument(parse_span)
@@ -774,45 +1005,33 @@ pub async fn process_single_file_expecting(
         };
 
         let total_count = summary.records;
-        let malformed_records = summary.malformed_records;
+        let counts = checked_counts(&summary);
 
-        // A malformed record is a record that was never published. It is counted for every
-        // file, and past the operator's limit the file is not extracted: announcing it complete
-        // would let a downstream stale-row purge delete the rows those records should have
-        // refreshed. The count and the reason stay in the marker either way.
-        let over_limit = (malformed_records > config.max_malformed_records).then(|| {
-            format!(
-                "{}: {} malformed record(s) skipped (first at decompressed position(s) {:?}), more than DISCOGS_MAX_MALFORMED_RECORDS={}",
-                file_name, malformed_records, summary.first_malformed_positions, config.max_malformed_records
-            )
-        });
-        state.write().await.malformed_records.add(data_type, malformed_records);
+        // The publishing pass read what the check read, or the file or the parser changed in
+        // between. The records are already out by now; the file is not announced complete,
+        // and its recorded check is dropped so the next run checks it again.
+        if counts != checked.counts {
+            let reason = format!(
+                "{file_name}: publishing read {counts:?}, but the check before it read {:?}; the file changed while it was processed",
+                checked.counts
+            );
+            let mut marker = state_marker.lock().await;
+            marker.processing_phase.file_checks.remove(file_name);
+            marker.processing_phase.errors.push(reason.clone());
+            marker.save(&marker_path).await?;
+            error!("❌ Failing Discogs {} extraction: {}", data_type, reason);
+            anyhow::bail!(reason);
+        }
+
+        // A malformed, empty or id-less record is a record that was never published. Each is
+        // counted for every file, in the marker and on /health, and announced as skipped.
+        add_record_counts(&mut *state.write().await, data_type, &counts);
         {
             let mut marker = state_marker.lock().await;
-            marker.record_malformed_records(file_name, malformed_records, &summary.first_malformed_positions);
-            if let Some(reason) = &over_limit {
-                marker.processing_phase.errors.push(reason.clone());
-                marker.save(&marker_path).await?;
-            }
+            marker.record_malformed_records(file_name, summary.malformed_records, &summary.first_malformed_positions);
+            marker.record_dropped_and_damaged(file_name, &counts);
         }
-        if let Some(reason) = over_limit {
-            error!("❌ Failing Discogs {} extraction: {}", data_type, reason);
-            anyhow::bail!(reason);
-        }
-
-        // The manifest's declared count must match what was parsed. A mismatch means the dump is
-        // not what the manifest describes, so fail here: before file_complete and
-        // extraction_complete go out, and with the file left not Completed in the marker so a
-        // rerun reprocesses it instead of treating the version as done.
-        if let Some(reason) = expected_records.and_then(|declared| declared_count_mismatch(file_name, declared, &summary)) {
-            {
-                let mut marker = state_marker.lock().await;
-                marker.processing_phase.errors.push(reason.clone());
-                marker.save(&marker_path).await?;
-            }
-            error!("❌ Failing Discogs {} extraction: {}", data_type, reason);
-            anyhow::bail!(reason);
-        }
+        let skipped_records = counts.dropped_records();
 
         // Send the file completion message BEFORE marking the file Completed in
         // the state marker. If this AMQP send fails, the marker stays NOT
@@ -821,7 +1040,7 @@ pub async fn process_single_file_expecting(
         // silently and permanently dropped (the previous "marker first" ordering
         // let an AMQP failure land in the window after the marker was already
         // durably Completed, so a retry would skip the file and never resend).
-        mq.send_file_complete(data_type, file_name, total_count, malformed_records).await?;
+        mq.send_file_complete(data_type, file_name, total_count, skipped_records).await?;
 
         // Now that the completion signal has been durably handed off to the
         // broker, mark the file as completed in the state marker.
@@ -829,7 +1048,7 @@ pub async fn process_single_file_expecting(
             let mut marker = state_marker.lock().await;
             marker.complete_file_processing(file_name, total_count);
             marker.save(&marker_path).await?;
-            info!("✅ Completed file processing in state marker: {} ({} records, {} malformed skipped)", file_name, total_count, malformed_records);
+            info!("✅ Completed file processing in state marker: {} ({} records, {} skipped)", file_name, total_count, skipped_records);
         }
 
         Ok(total_count)
@@ -995,7 +1214,7 @@ pub(crate) fn completion_counts(state_marker: &StateMarker, data_types: &[DataTy
     for (file_name, file_state) in &state_marker.processing_phase.progress_by_file {
         if let Some(dt) = extract_data_type(file_name) {
             counts.records.insert(dt.to_string(), file_state.records_extracted);
-            counts.skipped_lines.insert(dt.to_string(), file_state.malformed_records);
+            counts.skipped_lines.insert(dt.to_string(), file_state.dropped_records());
         }
     }
     let empty: Vec<String> = data_types.iter().map(|dt| dt.to_string()).filter(|dt| counts.records.get(dt).copied().unwrap_or(0) == 0).collect();
@@ -1095,7 +1314,7 @@ pub async fn run_extraction_loop(
     // processing function as the initial run.
     let check = {
         let (config, state, shutdown, shutdown_flag) = (config.clone(), state.clone(), shutdown.clone(), shutdown_flag.clone());
-        move |force: bool| {
+        move |request: RunRequest| {
             let (config, state, shutdown, shutdown_flag) = (config.clone(), state.clone(), shutdown.clone(), shutdown_flag.clone());
             let (mq_factory, compiled_rules) = (mq_factory.clone(), compiled_rules.clone());
             async move {
@@ -1106,7 +1325,7 @@ pub async fn run_extraction_loop(
                     .await
                     .context("Failed to create downloader")?
                     .with_reload_version(config.reload_version.clone());
-                process_discogs_data(config, state, shutdown, shutdown_flag, force, &mut downloader, mq_factory, compiled_rules).await
+                process_discogs_run(config, state, shutdown, shutdown_flag, request, &mut downloader, mq_factory, compiled_rules).await
             }
         }
     };
@@ -1118,7 +1337,9 @@ pub async fn run_extraction_loop(
 
 /// Run checks on the periodic schedule and on `/trigger`, retrying a failed check with backoff.
 ///
-/// `run_check(force_reprocess)` runs one check. After a success the loop waits the full
+/// `run_check(request)` runs one check. A trigger's request is `operator_triggered`; a
+/// periodic check's and a retry's are not, so a retry does not discard what the failed check
+/// recorded. After a success the loop waits the full
 /// `periodic` interval; after a failure (`Ok(false)` or `Err`) it marks the status `Failed` and
 /// retries after the backoff from [`CheckSchedule`] (minutes, growing to hours), so a broker
 /// blip during a monthly check delays the dump by minutes rather than a whole interval. The
@@ -1136,7 +1357,7 @@ pub(crate) async fn periodic_check_loop<F, Fut>(
     trigger: Arc<tokio::sync::Mutex<Option<bool>>>,
     mut run_check: F,
 ) where
-    F: FnMut(bool) -> Fut,
+    F: FnMut(RunRequest) -> Fut,
     Fut: std::future::Future<Output = Result<bool>>,
 {
     let mut schedule = CheckSchedule::new(periodic);
@@ -1170,19 +1391,19 @@ pub(crate) async fn periodic_check_loop<F, Fut>(
             warn!("🔁 Retrying the failed check in {} minutes (consecutive failures: {})", wait.as_secs() / 60, schedule.consecutive_failures());
         }
 
-        let (label, force) = tokio::select! {
+        let (label, request) = tokio::select! {
             _ = sleep(wait) => {
                 if schedule.consecutive_failures() == 0 {
                     info!("🔄 Starting periodic check for new or updated Discogs files...");
-                    ("Periodic check", false)
+                    ("Periodic check", RunRequest::default())
                 } else {
                     info!("🔄 Retrying failed Discogs check (force_reprocess={})...", retry_force);
-                    ("Retried check", retry_force)
+                    ("Retried check", RunRequest { force_reprocess: retry_force, operator_triggered: false })
                 }
             }
             force = wait_for_trigger(&trigger) => {
                 info!("🔄 Extraction triggered via API (force_reprocess={})...", force);
-                ("Triggered extraction", force)
+                ("Triggered extraction", RunRequest { force_reprocess: force, operator_triggered: true })
             }
             _ = shutdown.notified() => {
                 info!("🛑 Shutdown requested, stopping periodic checks");
@@ -1191,7 +1412,8 @@ pub(crate) async fn periodic_check_loop<F, Fut>(
         };
 
         let start = Instant::now();
-        let succeeded = match run_check(force).await {
+        let force = request.force_reprocess;
+        let succeeded = match run_check(request).await {
             Ok(true) => {
                 info!("✅ {} completed successfully in {:?}", label, start.elapsed());
                 true

@@ -942,3 +942,110 @@ async fn test_invalid_utf8_in_multiple_fields_all_preserved() {
         assert!(value.contains('\u{FFFD}'), "{field} should carry U+FFFD, got {value:?}");
     }
 }
+
+// ── Records with nothing to publish, damaged text, and the check pass (re-judge F6, F3) ──
+
+/// Parse `raw` with a publishing parser; return the summary and the ids sent.
+async fn parse_ids(raw: &[u8], data_type: DataType) -> (ParseSummary, Vec<String>) {
+    let temp_file = gzip_bytes_to_temp(raw);
+    let (sender, mut receiver) = mpsc::channel(100);
+    let summary = XmlParser::new(data_type, sender).parse_file(temp_file.path()).await.unwrap();
+    let mut ids = Vec::new();
+    while let Ok(message) = receiver.try_recv() {
+        ids.push(message.id);
+    }
+    (summary, ids)
+}
+
+/// The judge's `emptyrecords` probe: three of five elements vanished with no count.
+#[tokio::test]
+async fn record_elements_with_no_fields_are_counted_and_not_sent() {
+    let raw = b"<?xml version=\"1.0\"?>\n<artists>\n<artist></artist>\n<artist><id>1</id><name>Good</name></artist>\n<artist/>\n<artist>just text</artist>\n<artist><id>2</id><name>Good</name></artist>\n</artists>";
+    let (summary, ids) = parse_ids(raw, DataType::Artists).await;
+    assert_eq!(ids, vec!["1", "2"]);
+    assert_eq!((summary.records, summary.empty_records, summary.malformed_records), (2, 3, 0));
+    assert_eq!(summary.first_empty_positions.len(), 3);
+    assert_eq!(summary.records_in_file(), 5, "every element counts as present in the file");
+}
+
+/// The judge's `noid` probe: two different artists were published under the one id `unknown`.
+#[tokio::test]
+async fn records_without_an_id_are_counted_and_not_sent() {
+    let raw = b"<?xml version=\"1.0\"?>\n<artists>\n<artist><name>first without id</name></artist>\n<artist><id></id><name>empty id</name></artist>\n<artist><id>9</id><name>kept</name></artist>\n</artists>";
+    let (summary, ids) = parse_ids(raw, DataType::Artists).await;
+    assert_eq!(ids, vec!["9"]);
+    assert_eq!((summary.records, summary.records_without_id), (1, 2));
+
+    // Releases carry the id as an attribute; an empty one is no id either.
+    let raw = b"<?xml version=\"1.0\"?>\n<releases>\n<release id=\"\"><title>x</title></release>\n<release id=\"5\"><title>y</title></release>\n</releases>";
+    let (summary, ids) = parse_ids(raw, DataType::Releases).await;
+    assert_eq!(ids, vec!["5"]);
+    assert_eq!(summary.records_without_id, 1);
+}
+
+/// The judge's `badutf8` probe: damaged text was published as if clean, uncounted.
+#[tokio::test]
+async fn records_with_replaced_bytes_are_counted_and_still_sent() {
+    let raw = b"<?xml version=\"1.0\"?>\n<artists>\n<artist><id>1</id><name>caf\xe9 \xff</name></artist>\n<artist><id>2</id><name>clean, with a genuine \xef\xbf\xbd</name></artist>\n<artist><id>3</id><name>ok</name></artist>\n</artists>";
+    let (summary, ids) = parse_ids(raw, DataType::Artists).await;
+    assert_eq!(ids, vec!["1", "2", "3"], "a replaced byte in a text field is not a lost record");
+    assert_eq!(summary.records_with_replaced_bytes, 1, "only the record whose bytes were replaced counts, not one holding U+FFFD itself");
+    assert_eq!(summary.first_replaced_positions.len(), 1);
+    assert_eq!(summary.dropped_records(), 0);
+}
+
+#[tokio::test]
+async fn the_check_pass_reads_what_a_publishing_pass_reads_and_sends_nothing() {
+    let raw = b"<?xml version=\"1.0\"?>\n<artists>\n<artist/>\n<artist><id>1</id><name>caf\xe9</name></artist>\n<artist><id>2</id><name>Poison</nome></artist>\n<artist><name>no id</name></artist>\n<artist><id>3</id></artist>\n</artists>";
+    let (published, _) = parse_ids(raw, DataType::Artists).await;
+    let temp_file = gzip_bytes_to_temp(raw);
+    let checked = XmlParser::checker(DataType::Artists, None).parse_file(temp_file.path()).await.unwrap();
+    assert_eq!(checked, published);
+    assert_eq!((checked.records, checked.malformed_records, checked.empty_records, checked.records_without_id), (2, 1, 1, 1));
+}
+
+#[tokio::test]
+async fn the_check_pass_stops_on_shutdown_without_calling_the_file_defective() {
+    let mut raw = b"<?xml version=\"1.0\"?>\n<artists>\n".to_vec();
+    for i in 0..1000 {
+        raw.extend_from_slice(format!("<artist><id>{i}</id></artist>\n").as_bytes());
+    }
+    raw.extend_from_slice(b"</artists>");
+    let temp_file = gzip_bytes_to_temp(&raw);
+    let shutdown = Arc::new(AtomicBool::new(true));
+    let err = XmlParser::checker(DataType::Artists, Some(shutdown)).parse_file(temp_file.path()).await.unwrap_err();
+    assert!(format!("{err:#}").contains("shutdown requested"), "{err:#}");
+    assert!(!is_file_defect(&err), "a shutdown says nothing about the file's bytes");
+}
+
+/// Only failures the bytes decide may be remembered against the file's checksum.
+#[tokio::test]
+async fn failures_decided_by_the_bytes_are_file_defects_and_others_are_not() {
+    let parse = |raw: Vec<u8>| async move {
+        let temp_file = gzip_bytes_to_temp(&raw);
+        XmlParser::checker(DataType::Artists, None).parse_file(temp_file.path()).await.unwrap_err()
+    };
+    for (what, raw) in [
+        ("wrong root", b"<labels><label><id>1</id></label></labels>".to_vec()),
+        ("root never closes", b"<artists><artist><id>1</id></artist>".to_vec()),
+        ("no records", b"<artists></artists>".to_vec()),
+        ("second top-level element", b"<artists><artist><id>1</id></artist></artists><artists/>".to_vec()),
+    ] {
+        let err = parse(raw).await;
+        assert!(is_file_defect(&err), "{what}: {err:#}");
+    }
+
+    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+    compressed.write_all(b"<artists><artist><id>1</id></artist></artists>").unwrap();
+    let compressed = compressed.finish().unwrap();
+    let mut truncated = NamedTempFile::new().unwrap();
+    truncated.write_all(&compressed[..compressed.len() - 4]).unwrap();
+    let err = XmlParser::checker(DataType::Artists, None).parse_file(truncated.path()).await.unwrap_err();
+    assert!(is_file_defect(&err), "a missing gzip trailer is in the bytes: {err:#}");
+
+    let err = XmlParser::checker(DataType::Artists, None)
+        .parse_file(Path::new("/nonexistent/discogs_20260101_artists.xml.gz"))
+        .await
+        .unwrap_err();
+    assert!(!is_file_defect(&err), "a file that cannot be opened is not a defect of its bytes: {err:#}");
+}

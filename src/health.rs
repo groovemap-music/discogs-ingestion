@@ -112,6 +112,23 @@ async fn require_trigger_token(State(token): State<Option<String>>, request: Req
     }
 }
 
+/// Per-entity counts and their total, as `/health` reports them.
+fn per_entity(counts: &crate::types::ExtractionProgress) -> serde_json::Value {
+    json!({
+        "artists": counts.artists,
+        "labels": counts.labels,
+        "masters": counts.masters,
+        "releases": counts.releases,
+        "total": counts.total(),
+    })
+}
+
+fn sorted<'a>(names: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
+    let mut names: Vec<&String> = names.collect();
+    names.sort_unstable();
+    names
+}
+
 async fn health_handler(State((state, _)): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
     let state = state.read().await;
 
@@ -145,6 +162,16 @@ async fn health_handler(State((state, _)): State<AppState>) -> (StatusCode, Json
             "releases": state.malformed_records.releases,
             "total": state.malformed_records.total(),
         },
+        // Records dropped for having no fields or no id, and records published with invalid
+        // UTF-8 replaced. Counted apart from malformed records: they do not count against
+        // DISCOGS_MAX_MALFORMED_RECORDS.
+        "empty_records": per_entity(&state.empty_records),
+        "records_without_id": per_entity(&state.records_without_id),
+        "records_with_replaced_bytes": per_entity(&state.records_with_replaced_bytes),
+        // Files being read end to end before any record of them is published (the check
+        // pass), and files refused for their bytes, with the reason.
+        "checking_files": sorted(state.checking_files.iter()),
+        "refused_files": state.refused_files,
         "last_extraction_time": {
             "artists": state.last_extraction_time.get(&crate::types::DataType::Artists).map(|t| t.elapsed().as_secs_f64()),
             "labels": state.last_extraction_time.get(&crate::types::DataType::Labels).map(|t| t.elapsed().as_secs_f64()),
@@ -174,6 +201,11 @@ async fn metrics_handler(State((state, _)): State<AppState>) -> (StatusCode, Jso
         "malformed_records_masters": state.malformed_records.masters,
         "malformed_records_releases": state.malformed_records.releases,
         "malformed_records_total": state.malformed_records.total(),
+        "empty_records_total": state.empty_records.total(),
+        "records_without_id_total": state.records_without_id.total(),
+        "records_with_replaced_bytes_total": state.records_with_replaced_bytes.total(),
+        "checking_files": state.checking_files.len(),
+        "refused_files": state.refused_files.len(),
     });
 
     (StatusCode::OK, Json(metrics))

@@ -65,6 +65,18 @@ pub struct ExtractorState {
     /// Malformed records dropped this run, per entity type. Reported on `/health` and
     /// `/metrics`, so dropped records are visible without OpenTelemetry.
     pub malformed_records: ExtractionProgress,
+    /// Record elements with no fields dropped this run, per entity type. Not counted as
+    /// malformed, so not against `DISCOGS_MAX_MALFORMED_RECORDS`.
+    pub empty_records: ExtractionProgress,
+    /// Records with no id dropped this run, per entity type. Not counted as malformed.
+    pub records_without_id: ExtractionProgress,
+    /// Records published this run with invalid UTF-8 bytes replaced, per entity type.
+    pub records_with_replaced_bytes: ExtractionProgress,
+    /// Files being read end to end before any of their records is published.
+    pub checking_files: HashSet<String>,
+    /// Files refused this run because of their bytes, with the reason. A refusal recorded in
+    /// the state marker is repeated without reading the file again; see `docs/extraction.md`.
+    pub refused_files: HashMap<String, String>,
     pub extraction_status: ExtractionStatus,
 }
 

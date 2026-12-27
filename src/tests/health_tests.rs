@@ -522,3 +522,33 @@ async fn test_no_cors_headers_on_preflight_or_responses() {
     let resp = server.router().oneshot(req).await.unwrap();
     assert!(resp.headers().get("access-control-allow-origin").is_none());
 }
+
+/// A file being checked end to end shows as such, so a long check does not look stuck, and a
+/// refused file is named with its reason while the failed status holds.
+#[tokio::test]
+async fn test_health_handler_shows_checking_and_refused_files() {
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    {
+        let mut s = state.write().await;
+        s.checking_files.insert("discogs_20260101_releases.xml.gz".to_string());
+        s.refused_files.insert("discogs_20260101_labels.xml.gz".to_string(), "1 malformed record(s)".to_string());
+        s.empty_records.labels = 3;
+        s.records_without_id.artists = 2;
+        s.records_with_replaced_bytes.releases = 4;
+        s.extraction_status = ExtractionStatus::Failed;
+    }
+    let trigger = Arc::new(Mutex::new(None::<bool>));
+    let (status, json) = health_handler(State((state.clone(), trigger.clone()))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let value = json.0;
+    assert_eq!(value["checking_files"], serde_json::json!(["discogs_20260101_releases.xml.gz"]));
+    assert_eq!(value["refused_files"]["discogs_20260101_labels.xml.gz"], "1 malformed record(s)");
+    assert_eq!(value["empty_records"]["labels"], 3);
+    assert_eq!(value["records_without_id"]["total"], 2);
+    assert_eq!(value["records_with_replaced_bytes"]["releases"], 4);
+
+    let (_, metrics) = metrics_handler(State((state, trigger))).await;
+    assert_eq!(metrics.0["refused_files"], 1);
+    assert_eq!(metrics.0["checking_files"], 1);
+    assert_eq!(metrics.0["empty_records_total"], 3);
+}

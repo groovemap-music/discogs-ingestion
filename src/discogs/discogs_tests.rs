@@ -735,6 +735,7 @@ async fn run_fails_before_parsing_when_no_published_checksum_is_listed() {
 struct CheckCall {
     at: tokio::time::Instant,
     force: bool,
+    triggered: bool,
     status_before: ExtractionStatus,
 }
 
@@ -750,11 +751,16 @@ async fn drive_periodic_loop(periodic: Duration, outcomes: Vec<Result<bool>>, in
 
     let check = {
         let (state, shutdown_flag, calls, outcomes) = (state.clone(), shutdown_flag.clone(), calls.clone(), outcomes.clone());
-        move |force: bool| {
+        move |request: RunRequest| {
             let (state, shutdown_flag, calls, outcomes) = (state.clone(), shutdown_flag.clone(), calls.clone(), outcomes.clone());
             async move {
                 let status_before = state.read().await.extraction_status;
-                calls.lock().unwrap().push(CheckCall { at: tokio::time::Instant::now(), force, status_before });
+                calls.lock().unwrap().push(CheckCall {
+                    at: tokio::time::Instant::now(),
+                    force: request.force_reprocess,
+                    triggered: request.operator_triggered,
+                    status_before,
+                });
                 let next = outcomes.lock().unwrap().pop_front();
                 match next {
                     Some(Ok(true)) => {
@@ -831,6 +837,9 @@ async fn test_periodic_loop_retries_failed_trigger_with_same_force_flag() {
     assert!(gaps[0] >= Duration::from_secs(300) && gaps[0] < Duration::from_secs(360), "a failed trigger is retried after ~5 minutes: {gaps:?}");
     assert!(calls[0].force && calls[1].force, "the retry repeats the trigger's force_reprocess: {calls:?}");
     assert!(!calls[2].force, "after the forced run succeeds, periodic checks do not force: {calls:?}");
+    // Only the trigger itself is the operator's request: its retry keeps the file checks the
+    // failed run recorded, so a refused file is not read again on every retry.
+    assert!(calls[0].triggered && !calls[1].triggered && !calls[2].triggered, "{calls:?}");
 }
 
 // ── End-of-run summary ───────────────────────────────────────────────────────
