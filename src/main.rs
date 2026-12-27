@@ -397,3 +397,8 @@ fn build_tracing_filter(log_level: &str) -> String {
 #[cfg(test)]
 #[path = "tests/main_tests.rs"]
 mod tests;
+
+// The same capture helper the library's tests use.
+#[cfg(test)]
+#[path = "test_logging.rs"]
+mod test_logging;

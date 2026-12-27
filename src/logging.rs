@@ -176,7 +176,7 @@ mod tests {
                 .event_format(EnvironmentJson::new(environment.map(str::to_string)))
                 .with_writer(move || writer.clone()),
         );
-        tracing::subscriber::with_default(subscriber, || {
+        crate::test_logging::with_default(subscriber, || {
             let span = tracing::info_span!("extraction", source = "discogs");
             let _entered = span.enter();
             tracing::info!(environment = "event-specific", records = 7, "quoted \"message\"\nnext line");

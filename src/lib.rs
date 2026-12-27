@@ -15,6 +15,9 @@ pub mod state_marker;
 pub mod telemetry;
 pub mod types;
 
+#[cfg(test)]
+mod test_logging;
+
 // Frozen compatibility paths for downstream Discogs callers.
 pub use discogs::downloader as discogs_downloader;
 pub use discogs::normalize;

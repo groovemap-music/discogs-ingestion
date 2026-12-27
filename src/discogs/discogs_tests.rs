@@ -867,7 +867,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SummaryLog {
 fn summary_logs(success: bool, shutdown: bool, failed: &[&str], finished: &[&str], records: u64) -> String {
     let log = SummaryLog::default();
     let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).with_ansi(false).with_writer(log.clone()).finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::test_logging::set_default(subscriber);
     let failed: Vec<String> = failed.iter().map(|f| f.to_string()).collect();
     let finished: HashSet<String> = finished.iter().map(|f| f.to_string()).collect();
     log_run_summary(success, shutdown, &failed, &finished, records);

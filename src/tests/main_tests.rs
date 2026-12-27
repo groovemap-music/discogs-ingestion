@@ -93,7 +93,7 @@ fn test_binary_crate_events_pass_configured_filter() {
     // Regression: the filter listed only `extractor=`, so every event from main.rs was dropped.
     let capture = LogCapture::default();
     let subscriber = main_filtered_subscriber("INFO", &capture);
-    tracing::subscriber::with_default(subscriber, || {
+    crate::test_logging::with_default(subscriber, || {
         tracing::error!(target: BINARY_TARGET, "binary error event");
         tracing::info!(target: BINARY_TARGET, "binary info event");
         tracing::debug!(target: BINARY_TARGET, "binary debug event (below INFO)");
@@ -110,7 +110,7 @@ async fn test_failed_initial_run_emits_error_event_through_filter() {
     // announce the cooldown through the same filter, or the restart-loop backstop is invisible.
     let capture = LogCapture::default();
     let subscriber = main_filtered_subscriber("INFO", &capture);
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::test_logging::set_default(subscriber);
 
     let err = anyhow::anyhow!("initial Discogs run failed");
     let token = CancellationToken::new();
@@ -131,7 +131,7 @@ async fn test_failure_event_logs_the_root_cause_not_only_the_outer_context() {
     // actual "Permission denied" cause dropped. The whole chain must reach the log.
     let capture = LogCapture::default();
     let subscriber = main_filtered_subscriber("INFO", &capture);
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::test_logging::set_default(subscriber);
 
     let err = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         .context("Failed to stage local manifest input: discogs_20000101_releases.xml.gz")
@@ -240,7 +240,7 @@ async fn test_failure_cooldown_skipped_when_shutdown_was_already_requested() {
     // A signal that arrived before the failure (nothing was waiting for it then) must still stop
     // the cooldown from starting.
     let capture = LogCapture::default();
-    let _guard = tracing::subscriber::set_default(main_filtered_subscriber("INFO", &capture));
+    let _guard = crate::test_logging::set_default(main_filtered_subscriber("INFO", &capture));
     let token = CancellationToken::new();
     token.cancel();
 
@@ -257,7 +257,7 @@ async fn test_failure_cooldown_skipped_for_one_shot_local_manifest_run() {
     // A --local-manifest run is one-shot and never restarted by a supervisor, so the restart-loop
     // backstop has nothing to protect: a failed smoke must give the prompt back at once.
     let capture = LogCapture::default();
-    let _guard = tracing::subscriber::set_default(main_filtered_subscriber("INFO", &capture));
+    let _guard = crate::test_logging::set_default(main_filtered_subscriber("INFO", &capture));
     let token = CancellationToken::new();
 
     let start = tokio::time::Instant::now();
