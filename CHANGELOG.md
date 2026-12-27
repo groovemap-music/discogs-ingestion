@@ -3,6 +3,28 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.6.1 (2026-12-26)
+
+### Release notes
+
+This release stops a check from publishing an older Discogs dump as the current one. Upgrading is recommended before any full load.
+
+Consumers treat each `extraction_complete` as the current dump and purge the rows it does not carry. In earlier releases, one Discogs year page that failed to load could make a check skip that year and take the newest version left, which could be an older dump. Retention had already deleted that version's marker, so it was published again and announced complete. A loader that does not compare `dump_version` would then overwrite newer rows with the older dump and purge the rows that dump lacks.
+
+#### Behaviour changes
+
+- **A failed or empty year page now fails the check, and the check is retried.** A year page that answers with an error status, cannot be fetched or read, or lists no dump files used to be skipped. Every year page a check reads must now be readable and list dump files, with one exception: the newest year's page may list nothing in January of that year, before its first dump is uploaded. The December dump of the year before is then the newest one.
+- **The version never goes back.** `DISCOGS_ROOT` now holds `.discogs_high_water.json`, the newest version a check ever started. It is written before anything is downloaded. On the first start it is derived from the files already on disk, so an existing install keeps its mark. A check, restart or trigger that is offered an older version fails and publishes nothing, and an unfinished first load is resumed rather than replaced. Do not delete `.discogs_high_water.json`; retention never removes it.
+- **A version already done publishes nothing.** A restart or check on a completed version no longer re-announces it. It fetches only that version's `CHECKSUM`. A data file whose published checksum has changed, because Discogs re-uploaded it, is downloaded and processed again on its own.
+
+#### New settings
+
+- **`DISCOGS_RELOAD_VERSION`** is new and optional, in `YYYYMMDD` form, and unset by default. It processes an older version on purpose, for example when Discogs withdraws the newest dump. Remove it once that run is done. After a deliberate reload, going back to the newer version needs that variable removed and a forced reprocess, because the newer version is already marked done. No existing setting changes.
+
+### Fix
+
+- **discogs**: never publish an older dump, and publish nothing for a version already done
+
 ## v0.6.0 (2026-12-25)
 
 ### Release notes

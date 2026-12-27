@@ -61,7 +61,9 @@ set `DISCOGS_RELOAD_VERSION=<YYYYMMDD>`. Every check then selects exactly that v
 the listing (the check fails if it is not listed as a complete set). If that version already
 completed and its marker is still on disk, add `FORCE_REPROCESS=true` or trigger with
 `force_reprocess`. The high-water mark stays where it is. Remove the variable once the run is
-done, or every later check keeps selecting that version.
+done, or every later check keeps selecting that version. Going back to the newer version
+afterwards needs `DISCOGS_RELOAD_VERSION` removed and a forced reprocess, because the newer
+version is already marked done.
 
 **A version already done publishes nothing.** A check that finds the version completed in its
 state marker downloads nothing, hashes nothing and publishes nothing. It fetches only that
