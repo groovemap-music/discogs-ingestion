@@ -3,6 +3,49 @@
 All notable changes to this repository will be recorded here by Commitizen from
 Conventional Commits.
 
+## v0.7.0 (2026-12-27)
+
+### Release notes
+
+This release changes what a dump file publishes and what the completion events count. Read "Upgrading from v0.6.1" and "Breaking changes" before the next full load.
+
+#### Upgrading from v0.6.1
+
+Each step was checked against the code of this release and of v0.6.1.
+
+1. **Stop v0.6.1 any way you like, then start this release; nothing needs migrating.** v0.6.1 does not stop in the middle of a file on a SIGTERM: it stops starting new files, finishes the file it is reading (for the releases dump, hours), and exits only then, so a container stop ends in a kill when its grace period runs out. That is safe. A file is marked Completed only after its `file_complete` is sent, and starting a file resets its record, so a killed file is read and sent again from its first record by this release, never taken as finished; consumers handle a record sent twice by its `id` and `sha256`. Files that had finished are skipped. The state marker gains `processing_phase.file_checks` and new per-file counts, all defaulted, so a marker from v0.6.1 still loads.
+2. **Allow for the check pass.** Every file is now read once without publishing anything, and only if it passes is it read again and published. The check ran at about 94 MB of XML per second (measured on one machine, an Apple M1 Pro, on a generated releases dump of 120,000 records, 356 MB of XML), so its time is the dump's decompressed size divided by that rate. The recorded Discogs listing shows the December 2026 releases dump at 10.6 GB of gzip; at the generated dump's 4.8 to 1 compression that is about 51 GB of XML and about 9 minutes, and at 8 to 1 about 85 GB and 15 minutes. The other three dumps add seconds to a couple of minutes. A slower host takes longer in proportion. `GET /health` lists a file being checked under `checking_files`.
+3. **A refused file now publishes nothing, and stays refused.** A file over `DISCOGS_MAX_MALFORMED_RECORDS` (default `0`), with a truncated gzip or an unclosed root, or whose records do not add up to a manifest's declared count, used to publish its good records and then fail, and every retry published them again. Now none of its records is published. The refusal is remembered against the file's checksum and this release's version, so a retry or restart does not read it again: `GET /health` answers `503` and lists it under `refused_files` with the reason. It is read again when its bytes change, on `POST /trigger`, or when another release runs. A first run of this release therefore re-checks every file that v0.6.1 had not finished.
+4. **Consumers: `total_processed` and `record_counts` now count what was sent.** In v0.6.1 they held the parsed count, including the records the skip rules (`DATA_QUALITY_RULES`) dropped, which the contract says they must not. A consumer that compared them with its own tally of data events received more than was announced; after the upgrade the two agree. If you use skip rules, those counts drop by the skipped records. The skipped records are reported in two new fields: `rule_skipped_records` on `file_complete` and `rule_skipped_record_counts` on `extraction_complete`. Both are optional and additive in v1.
+5. **Consumers that validate events against the schema: it is stricter.** `dump_version` and `extraction_complete`'s `version` must match `^[0-9]{8}$`, and a release's `labels[].id` must be a string. The producer already sent exactly these, so real events still validate; the fixtures and the schema now say so. Take the new schema from `contracts/catalog-events/v1` and regenerate any binding.
+6. **Orchestrators: the service stops when it cannot bind its control port.** It used to log the error and run on with no `/health`. It now exits with status 1 at startup if `HEALTH_PORT` is taken, so a restart policy loops until the port is free. A `--local-manifest` run is one-shot and binds no port at all.
+7. **Going back to v0.6.1.** The marker's extra fields are ignored by v0.6.1 and nothing needs deleting. v0.6.1 does not know the check: a file this release refused is read and published up to its defect again, which is the behaviour this release removes.
+
+#### Breaking changes
+
+These changes need action from existing deployments and consumers. Each item says what to do.
+
+- **A file that fails its check publishes none of its records.** Retries and restarts do not read it again until its bytes, the release or `POST /trigger` change that. Fix or re-fetch the dump, or raise `DISCOGS_MAX_MALFORMED_RECORDS` knowing that records are lost.
+- **`total_processed` and `record_counts` count records sent, not records parsed.** They drop by the records the skip rules removed, which `rule_skipped_records` and `rule_skipped_record_counts` now report. Compare them with the data events you received, not with the dump.
+- **The event schema is stricter:** `dump_version` and `version` must be `YYYYMMDD`, and `labels[].id` is a string. Update a validator or binding that predates this release.
+- **Records without an id are no longer published.** v0.6.1 published every one of them under the shared id `unknown`, each overwriting the last. Now they are dropped and counted (`records_without_id`, and in `skipped_lines`). If a past dump held any, the one `unknown` record they left is not refreshed again, and no operator action is needed: after the next complete load, `discogs-sql-loader` deletes its row with the other stale rows of that dump, and `discogs-graph-enricher` keeps its node but marks it `removed_from_discogs` (and `removed_in_dump`), as it marks every record a dump no longer carries. Readers that skip removed records skip it too. Whether any real dump held such a record has not been checked; the new `records_without_id` count will show it.
+- **The service exits with status 1 when `HEALTH_PORT` cannot be bound**, instead of running on with no `/health`.
+
+#### Behaviour changes
+
+- **One SIGTERM ends a run.** The run stops between batches (at once while it lists or downloads), saves its state marker and exits. No `file_complete` or `extraction_complete` is sent for what was cut short. A second signal still exits at once, with status 143 or 130.
+- **More bad records are counted.** Record elements with no fields, records with no id, and records whose text held invalid UTF-8 are counted apart from malformed ones, logged (the first five of each, at `warning`) and shown on `GET /health` and `GET /metrics`. The first two are dropped and are included in `skipped_lines`; the third is published with U+FFFD in place of the bad bytes. Before, an id-less record was published under the shared id `unknown`. None of the three counts against `DISCOGS_MAX_MALFORMED_RECORDS`, since no real dump has been checked for them, so no dump that loads today is refused for them. Watch the counts after a full load.
+- **A stopped file is joined before it returns.** The normalizer, batcher and publisher no longer keep running after a file stops on an error.
+- **`--help` lists the variables a first run needs**, including `RABBITMQ_HOST`, `RABBITMQ_USERNAME`, `DISCOGS_ROOT` and `DISCOGS_MAX_MALFORMED_RECORDS`. The unused `config`, `encoding_rs` and `encoding_rs_io` crates are gone.
+
+### Fix
+
+- **discogs**: join every stage before a stopped file returns, and give the contract fixtures real values
+- **discogs**: stop on the first SIGTERM, and tidy startup, help and docs
+- **discogs**: announce the number of records actually sent
+- **discogs**: bound the UTF-8 replacement tracker and credit each record once
+- **discogs**: check a whole file before publishing any of it, and count every bad record
+
 ## v0.6.1 (2026-12-26)
 
 ### Release notes

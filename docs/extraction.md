@@ -120,11 +120,14 @@ it goes, so `/health` keeps answering.
 releases dump of 120,000 records (356 MB of XML, 74 MB gzip, no real data): the check took
 3.7 to 3.8 s, about 94 MB of XML per second or 32,000 releases per second; gzip alone took
 0.5 s of that. Re-measured after the replacement tracking below was bounded: unchanged
-within noise. For a full releases dump, take its decompressed size: at roughly 80 GB of XML
-(about 11 GB gzip and some 18 million releases, figures from memory and unverified) the
-check adds about 14 minutes (80,000 MB at 94 MB/s), or about 9 minutes going by record
-count. The other three dumps are a few hundred MB of gzip each and add seconds to a minute
-or two. A slower host takes longer in proportion. To repeat the measurement, time
+within noise. The time scales with the decompressed size of the dump, at about 94 MB of XML per
+second. The recorded Discogs listing (`tests/fixtures/discogs_listing/recorded/year_2026.html`)
+shows the December 2026 releases dump at 10.6 GB of gzip. The generated dump compressed 4.8 to 1
+(356 MB to 74 MB), which would make that dump about 51 GB of XML and the check about 9 minutes.
+Real XML may compress better, and then it holds more XML and takes longer in proportion: at 8 to 1
+it would be about 85 GB and 15 minutes. Divide the decompressed size by 94 MB/s for your own dump.
+The other three dumps are a few hundred MB of gzip each and add seconds to a minute or two. A
+slower host takes longer in proportion. To repeat the measurement, time
 `XmlParser::checker` over a generated dump with `cargo build --release`.
 
 **A refused file is remembered.** The check's result depends only on the file's bytes and on
