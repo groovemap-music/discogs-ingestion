@@ -432,7 +432,7 @@ fn test_message_properties_carry_the_trace_context() {
     let provider = SdkTracerProvider::builder().with_simple_exporter(InMemorySpanExporter::default()).build();
     let subscriber = tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(provider.tracer("message-queue-tests")));
 
-    let (properties, trace_id) = tracing::subscriber::with_default(subscriber, || {
+    let (properties, trace_id) = crate::test_logging::with_default(subscriber, || {
         let span = telemetry::publish_span("groovemap-discogs-artists");
         let _entered = span.enter();
         (MessageQueue::message_properties(), span.context().span().span_context().trace_id())
@@ -667,7 +667,7 @@ async fn test_refused_amqp_connection_logs_target_and_cause_without_the_password
     };
     let logs = LogBuffer::default();
     let subscriber = tracing_subscriber::fmt().with_writer(logs.clone()).with_ansi(false).finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::test_logging::set_default(subscriber);
 
     let url = format!("amqp://groovemap:s3cr3t-pass@127.0.0.1:{port}/");
     let err = match MessageQueue::new(&url, 2, "groovemap-discogs").await {

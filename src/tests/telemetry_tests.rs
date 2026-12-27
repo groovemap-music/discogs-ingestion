@@ -594,7 +594,7 @@ where
     let provider = SdkTracerProvider::builder().with_simple_exporter(exporter.clone()).build();
     let subscriber = tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(provider.tracer("telemetry-tests")));
 
-    tracing::subscriber::with_default(subscriber, body);
+    crate::test_logging::with_default(subscriber, body);
 
     provider.force_flush().expect("force_flush should succeed for the in-memory span exporter");
     exporter.get_finished_spans().expect("in-memory span exporter should hand back its spans")
