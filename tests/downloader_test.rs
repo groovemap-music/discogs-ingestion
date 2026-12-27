@@ -727,8 +727,18 @@ async fn recorded_server() -> mockito::ServerGuard {
     let reconstructed = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/discogs_listing/year_2025_complete.html");
     let mut server = mockito::Server::new_async().await;
     server.mock("GET", "/").with_status(200).with_body(recorded("index.html")).create_async().await;
-    server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(recorded("year_2026.html")).create_async().await;
-    server.mock("GET", "/?prefix=data%2F2025%2F").with_status(200).with_body(std::fs::read_to_string(reconstructed).unwrap()).create_async().await;
+    server
+        .mock("GET", "/?prefix=data%2F2026%2F")
+        .with_status(200)
+        .with_body(recorded("year_2026.html"))
+        .create_async()
+        .await;
+    server
+        .mock("GET", "/?prefix=data%2F2025%2F")
+        .with_status(200)
+        .with_body(std::fs::read_to_string(reconstructed).unwrap())
+        .create_async()
+        .await;
     server
         .mock("GET", "/?download=data%2F2026%2Fdiscogs_20261201_CHECKSUM.txt")
         .with_status(200)
