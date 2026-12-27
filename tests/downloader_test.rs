@@ -661,7 +661,8 @@ async fn test_download_discogs_data_with_mockito() {
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Listing-page fixtures. These are RECONSTRUCTED from the link format the scraper's regexes
-// describe, NOT recorded from data.discogs.com (see tests/fixtures/discogs_listing/README.md).
+// describe, NOT recorded from data.discogs.com (see tests/fixtures/discogs_listing/README.md);
+// the recorded copies are tested further down.
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// Serve the fixture listing (index, the given 2026 page, and the 2025 page with its December
@@ -708,4 +709,51 @@ async fn test_listing_fixture_changed_markup_is_a_failure_not_success() {
     // The 2025 page still parses, but the 2026 page matching nothing must not let December
     // pass for the newest dump.
     assert!(err.contains("No dump files matched in the Discogs year 2026 directory"), "zero parsed links must fail the run: {err}");
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Recorded listing fixtures: real copies of data.discogs.com served by a local mock server
+// (tests/fixtures/discogs_listing/recorded/README.md). Nothing here contacts the site.
+// ──────────────────────────────────────────────────────────────────────────────
+
+fn recorded(name: &str) -> String {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/discogs_listing/recorded").join(name);
+    std::fs::read_to_string(p).unwrap()
+}
+
+/// Serve the recorded index, the recorded 2026 page and the recorded CHECKSUM file. The 2025
+/// page was not captured, so the reconstructed one stands in for it.
+async fn recorded_server() -> mockito::ServerGuard {
+    let reconstructed = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/discogs_listing/year_2025_complete.html");
+    let mut server = mockito::Server::new_async().await;
+    server.mock("GET", "/").with_status(200).with_body(recorded("index.html")).create_async().await;
+    server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(recorded("year_2026.html")).create_async().await;
+    server.mock("GET", "/?prefix=data%2F2025%2F").with_status(200).with_body(std::fs::read_to_string(reconstructed).unwrap()).create_async().await;
+    server
+        .mock("GET", "/?download=data%2F2026%2Fdiscogs_20261201_CHECKSUM.txt")
+        .with_status(200)
+        .with_body(recorded("CHECKSUM_20261201.txt"))
+        .create_async()
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn test_recorded_listing_selects_newest_complete_month_and_reads_published_checksums() {
+    use discogs_ingestion::discogs_downloader::DataSource;
+
+    let server = recorded_server().await;
+    let temp_dir = TempDir::new().unwrap();
+    let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), format!("{}/", server.url())).await.unwrap();
+
+    let files = downloader.list_dump_files().await.unwrap();
+    let selected = downloader.get_latest_monthly_files(&files).unwrap();
+    let mut names: Vec<String> = selected.iter().map(|f| f.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["artists", "labels", "masters", "releases"].map(|t| format!("data/2026/discogs_20261201_{t}.xml.gz")));
+
+    let published = downloader.published_checksums(&files, &selected).await.unwrap().expect("the Discogs source publishes checksums");
+    assert_eq!(published.len(), 4);
+    assert_eq!(published["discogs_20261201_labels.xml.gz"], "5cb4eee2589aebbc25f21ba093309ebc106e7a55a9bfb4c82d3fcbe84b7064db");
+    assert_eq!(published["discogs_20261201_releases.xml.gz"], "7e3325632e7b4ca0e14dc6b8208ee372f857f2c68fc3e6961d23e411309267bb");
 }
