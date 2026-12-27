@@ -71,15 +71,26 @@ impl HealthServer {
     }
 
     pub async fn run(self) -> anyhow::Result<()> {
+        let listener = self.bind_listener().await?;
+        self.serve(listener).await
+    }
+
+    /// Bind the control port. Split from [`Self::serve`] so the caller can stop at startup
+    /// when the port is taken, instead of running on without a health endpoint.
+    pub async fn bind_listener(&self) -> anyhow::Result<tokio::net::TcpListener> {
+        let addr = SocketAddr::new(self.bind, self.port);
+        tokio::net::TcpListener::bind(addr).await.map_err(|e| anyhow::anyhow!("cannot bind the control server to {addr}: {e}"))
+    }
+
+    /// Serve the control endpoints on a listener from [`Self::bind_listener`].
+    pub async fn serve(self, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
         let app = self.router();
 
-        let addr = SocketAddr::new(self.bind, self.port);
-        info!("🏥 Health server listening on {}", addr);
+        info!("🏥 Health server listening on {}", listener.local_addr()?);
         if self.trigger_token.is_none() {
             info!("🔒 POST /trigger is disabled: no TRIGGER_TOKEN or TRIGGER_TOKEN_FILE is set");
         }
 
-        let listener = tokio::net::TcpListener::bind(addr).await?;
         axum::serve(listener, app).await.map_err(|e| {
             error!("Health server error: {:#}", e);
             e.into()

@@ -15,7 +15,7 @@ use crate::polite_http::{PoliteClient, PoliteConfig};
 use crate::state_marker::StateMarker;
 use crate::types::{LocalFileInfo, S3FileInfo};
 
-// S3 file names already contain the full key (e.g., "data/2026/discogs_...xml.gz")
+// Listed file names hold the full path on the dump site (e.g., "data/2026/discogs_...xml.gz")
 // so no prefix stripping or re-prepending is needed.
 const DISCOGS_DATA_URL: &str = "https://data.discogs.com/";
 // This retry loop only fires for *post-connect* failures — partial reads,
@@ -145,7 +145,7 @@ impl Downloader {
         // Create output directory if it doesn't exist
         fs::create_dir_all(&self.output_directory).await.context("Failed to create output directory")?;
 
-        // List available files from S3
+        // List the available files (scraped from the Discogs data page)
         let available_files = self.list_dump_files().await?;
 
         // Get latest monthly dump
@@ -383,7 +383,7 @@ impl Downloader {
                     // URL decode the filename
                     let decoded_filename = urlencoding::decode(filename).context("Failed to URL decode filename")?.to_string();
 
-                    // Construct full S3 key
+                    // Build the full path of the file on the dump site
                     let s3_key = format!("data/{}/{}", year, decoded_filename);
 
                     ids.entry(version_id.to_string()).or_default().push(S3FileInfo { name: s3_key, size: 0 });
@@ -432,7 +432,7 @@ impl Downloader {
 
         info!("🔍 Listing available files from Discogs website...");
 
-        // Scrape file list from Discogs website instead of S3 listing
+        // The file list is scraped from the Discogs data page, not read from a bucket listing
         // This avoids the AccessDenied error from S3's ListBucket restriction
         let ids_map = self.scrape_file_list_from_discogs().await?;
 
@@ -449,8 +449,8 @@ impl Downloader {
         let mut ids: std::collections::HashMap<String, Vec<S3FileInfo>> = std::collections::HashMap::new();
 
         for file in files {
-            // Extract basename before splitting — the full S3 key may contain path separators.
-            // `file.name` is an S3 object key scraped from the Discogs public bucket listing —
+            // Extract basename before splitting — the full listed path may contain path separators.
+            // `file.name` is a path scraped from the Discogs data page —
             // operator-controlled infrastructure, not user input — and `.file_name()` discards
             // any path components, so no path escapes this function.
             let basename = std::path::Path::new(&file.name).file_name().and_then(|f| f.to_str()).unwrap_or(&file.name); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
@@ -635,8 +635,8 @@ impl Downloader {
     }
 
     pub async fn should_download(&self, file_info: &S3FileInfo) -> Result<bool> {
-        // Extract just the base filename for local checks. `file_info.name` is an S3 object
-        // key scraped from the Discogs public bucket listing (operator-controlled
+        // Extract just the base filename for local checks. `file_info.name` is a path
+        // scraped from the Discogs data page (operator-controlled
         // infrastructure, not user input); `.file_name()` discards any path components so
         // `local_path` below can never escape `output_directory`.
         let filename = std::path::Path::new(&file_info.name).file_name().and_then(|name| name.to_str()).unwrap_or("unknown_file"); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
@@ -671,10 +671,10 @@ impl Downloader {
     pub async fn download_file(&mut self, file_info: &S3FileInfo) -> Result<u64> {
         use futures::StreamExt;
 
-        // Use the full S3 key directly (name already contains the full path)
+        // Use the full listed path directly (name already contains the full path)
         let s3_key = &file_info.name;
         // Extract just the base filename for local storage (remove path components). `file_info.name`
-        // is an S3 object key scraped from the Discogs public bucket listing (operator-controlled
+        // is a path scraped from the Discogs data page (operator-controlled
         // infrastructure, not user input); `.file_name()` discards any path components so
         // `local_path` below can never escape `output_directory`.
         let filename = std::path::Path::new(&file_info.name).file_name().and_then(|name| name.to_str()).unwrap_or("unknown_file"); // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
@@ -682,7 +682,7 @@ impl Downloader {
 
         info!("⬇️ Downloading {}...", filename);
 
-        // Construct Discogs download URL (URL encode the S3 key)
+        // Construct Discogs download URL (URL encode the path)
         let download_url = format!("{}?download={}", self.base_url, urlencoding::encode(s3_key));
 
         let mut last_error: Option<anyhow::Error> = None;

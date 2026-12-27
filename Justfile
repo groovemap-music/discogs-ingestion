@@ -56,7 +56,11 @@ test-integration:
     done
     docker exec "$name" rabbitmq-diagnostics -q ping >/dev/null
     export GM_TEST_AMQP_URL="amqp://guest:guest@127.0.0.1:${port}" GM_TEST_RABBITMQ_CONTAINER="$name"
-    timeout 600 cargo test --all-features --locked --lib -- --ignored --test-threads=1
+    # macOS has no `timeout`; Homebrew coreutils calls it `gtimeout`. Without either, run unbounded.
+    if command -v timeout >/dev/null 2>&1; then limit=(timeout 600)
+    elif command -v gtimeout >/dev/null 2>&1; then limit=(gtimeout 600)
+    else limit=(); echo "warning: neither timeout nor gtimeout found, running without a time limit" >&2; fi
+    ${limit[@]+"${limit[@]}"} cargo test --all-features --locked --lib -- --ignored --test-threads=1
 
 # Quick-start smoke: start a disposable RabbitMQ at the deployment pin, create the `groovemap`
 # user the service logs in as, declare the four exchanges and bind one queue to each (an

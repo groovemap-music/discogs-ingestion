@@ -1116,3 +1116,72 @@ async fn a_record_damaged_across_many_events_counts_once() {
     assert_eq!(summary.records, 3);
     assert_eq!(summary.records_with_replaced_bytes, 2, "record 1 once, record 3 (self-closing) once, record 2 never");
 }
+
+/// One SIGTERM stops a publishing pass between records, and what was read still reaches the
+/// batcher, which saves the file's progress in the state marker so the next start resumes it.
+#[tokio::test]
+async fn shutdown_stops_a_publishing_pass_and_the_batcher_saves_the_marker() {
+    use crate::runtime::{ExtractorState, message_batcher};
+    use crate::state_marker::{PhaseStatus, StateMarker};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::RwLock;
+
+    let total = 5000;
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<artists>\n");
+    for id in 1..=total {
+        xml.push_str(&format!("<artist><id>{id}</id><name>Artist {id}</name></artist>\n"));
+    }
+    xml.push_str("</artists>");
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(xml.as_bytes()).unwrap();
+    let mut file = NamedTempFile::new().unwrap();
+    file.write_all(&encoder.finish().unwrap()).unwrap();
+    file.flush().unwrap();
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let marker_path = dir.path().join("marker.json");
+    let state_marker = Arc::new(tokio::sync::Mutex::new(StateMarker::new("20260101".to_string())));
+    state_marker.lock().await.start_file_processing("discogs_20260101_artists.xml.gz");
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let (parse_sender, parse_receiver) = mpsc::channel(4);
+    let (batch_sender, mut batch_receiver) = mpsc::channel(1000);
+    let batcher_config = crate::runtime::BatcherConfig {
+        batch_size: 10,
+        data_type: DataType::Artists,
+        state: Arc::new(RwLock::new(ExtractorState::default())),
+        state_marker: state_marker.clone(),
+        marker_path: marker_path.clone(),
+        file_name: "discogs_20260101_artists.xml.gz".to_string(),
+        state_save_interval: 100_000,
+    };
+    let batcher = tokio::spawn(message_batcher(parse_receiver, batch_sender, batcher_config));
+
+    // The SIGTERM arrives while the pass is running.
+    let stopper = {
+        let flag = flag.clone();
+        tokio::spawn(async move {
+            while batch_receiver.recv().await.is_some() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        })
+    };
+    let parser = XmlParser::new(DataType::Artists, parse_sender).with_shutdown(Some(flag.clone()));
+    let wait = std::time::Duration::from_secs(20);
+    let error = tokio::time::timeout(wait, parser.parse_file(file.path()))
+        .await
+        .expect("the parser must stop once the flag is set")
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("shutdown requested"), "{error:#}");
+    // `parse_file` borrows the parser, so its sender stays open until the parser is dropped;
+    // the batcher only ends once that sender is gone.
+    drop(parser);
+
+    tokio::time::timeout(wait, batcher).await.expect("the batcher must end").unwrap().unwrap();
+    tokio::time::timeout(wait, stopper).await.expect("the batch channel must close").unwrap();
+
+    let saved = StateMarker::load(&marker_path).await.unwrap().expect("the marker was saved");
+    let progress = saved.processing_phase.progress_by_file.get("discogs_20260101_artists.xml.gz").expect("progress recorded");
+    assert_eq!(progress.status, PhaseStatus::InProgress, "the file stays pending, so the next start resumes it");
+    assert!(progress.records_extracted > 0 && progress.records_extracted < total, "stopped part way: {}", progress.records_extracted);
+}

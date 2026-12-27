@@ -290,7 +290,7 @@ impl StateMarker {
     /// Load state marker from file. Callers only ever pass paths built by `file_path()` below,
     /// which embeds `version` as a substring of a fixed `.extraction_status_<version>.json`
     /// filename under an operator-controlled root — `version`
-    /// itself is always a slash-free basename fragment (see extractor.rs), so this can never
+    /// itself is always a slash-free basename fragment (see `process_file` in `discogs/mod.rs`), so this can never
     /// escape the configured root directory.
     pub async fn load(path: &Path) -> Result<Option<Self>> {
         if !path.exists() {

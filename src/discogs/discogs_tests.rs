@@ -878,7 +878,7 @@ fn summary_logs(success: bool, shutdown: bool, failed: &[&str], finished: &[&str
 fn successful_run_logs_success_lines_with_real_file_names() {
     let out = summary_logs(true, false, &[], &["b_labels.xml.gz", "a_artists.xml.gz"], 42);
     assert!(out.contains("All processing complete! Finished files: a_artists.xml.gz, b_labels.xml.gz"), "{out}");
-    assert!(out.contains("42 total records extracted"), "{out}");
+    assert!(out.contains("42 records extracted in this run"), "{out}");
     assert!(!out.contains("Run failed"), "{out}");
 }
 

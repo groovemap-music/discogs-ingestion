@@ -35,6 +35,13 @@ just setup
 just check
 ```
 
+`just setup` installs the toolchain and five pinned cargo tools through mise (`cargo-audit`,
+`cargo-cyclonedx`, `cargo-deny`, `cargo-llvm-cov`, `cargo-machete`; compiling them takes
+several minutes the first time), fetches the publication-hygiene base from GitHub and runs
+`cargo fetch`. `just check` runs the whole gate and needs the same tools. To only build and run
+the tests, `cargo test --all-features --locked` needs just a Rust toolchain and takes about two
+minutes.
+
 To see the service work end to end, run the smoke. It needs docker, and starts and removes its
 own RabbitMQ at the pinned deployment image, so there is no broker or user to set up first:
 
@@ -67,7 +74,10 @@ RABBITMQ_HOST=localhost DISCOGS_ROOT="$HOME/discogs-data" cargo run --locked
 curl http://localhost:8000/health
 ```
 
-SIGTERM or Ctrl+C starts a graceful stop. A second one exits at once, with status 143 or 130.
+SIGTERM or Ctrl+C starts a graceful stop: the run ends between batches (or at once while it is
+listing or downloading), saves its state marker, and exits, so the next start resumes the file.
+One SIGTERM is enough for a container stop. A second signal exits at once, with status 143 or 130.
+The service stops with an error at startup when `HEALTH_PORT` cannot be bound.
 
 ## Configuration
 
