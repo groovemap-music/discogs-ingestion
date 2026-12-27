@@ -91,6 +91,67 @@ pub struct FileProcessingStatus {
     /// in the dump.
     #[serde(default)]
     pub first_malformed_positions: Vec<u64>,
+    /// Record elements with no fields, dropped and never published. Not part of
+    /// `malformed_records`, so not counted against `DISCOGS_MAX_MALFORMED_RECORDS`.
+    #[serde(default)]
+    pub empty_records: u64,
+    /// Records with no id, dropped and never published. Not part of `malformed_records`.
+    #[serde(default)]
+    pub records_without_id: u64,
+    /// Published records whose text had invalid UTF-8 bytes replaced by U+FFFD.
+    #[serde(default)]
+    pub records_with_replaced_bytes: u64,
+}
+
+impl FileProcessingStatus {
+    /// Records of the file that were not published because of what they hold.
+    pub fn dropped_records(&self) -> u64 {
+        self.malformed_records + self.empty_records + self.records_without_id
+    }
+}
+
+/// What reading a whole file found, without publishing any of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckedCounts {
+    pub records: u64,
+    pub malformed_records: u64,
+    #[serde(default)]
+    pub empty_records: u64,
+    #[serde(default)]
+    pub records_without_id: u64,
+    #[serde(default)]
+    pub records_with_replaced_bytes: u64,
+}
+
+impl CheckedCounts {
+    /// Records not published because of what they hold: malformed, empty or without an id.
+    pub fn dropped_records(&self) -> u64 {
+        self.malformed_records + self.empty_records + self.records_without_id
+    }
+
+    /// Every record in the file, the count a manifest declares.
+    pub fn records_in_file(&self) -> u64 {
+        self.records + self.dropped_records()
+    }
+}
+
+/// The result of checking one file end to end before publishing any of it.
+///
+/// It depends only on the file's bytes and the parser, so it is recorded against both and
+/// reused while both are unchanged: a file that failed is not read again, and one that passed
+/// is not checked twice. The malformed-record limit and the declared count are applied to the
+/// recorded counts each time, so a changed limit takes effect without reading the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCheck {
+    /// SHA-256 of the bytes that were checked.
+    pub checksum: String,
+    /// [`crate::discogs::parser::PARSER_VERSION`] of the release that checked them.
+    pub parser_version: String,
+    pub checked_at: DateTime<Utc>,
+    /// What the file holds, when it could be read to the end.
+    pub counts: Option<CheckedCounts>,
+    /// Why it could not be read to the end, when its bytes stopped the parser.
+    pub defect: Option<String>,
 }
 
 impl Default for FileProcessingStatus {
@@ -105,6 +166,9 @@ impl Default for FileProcessingStatus {
             source_checksum: None,
             malformed_records: 0,
             first_malformed_positions: Vec::new(),
+            empty_records: 0,
+            records_without_id: 0,
+            records_with_replaced_bytes: 0,
         }
     }
 }
@@ -124,6 +188,10 @@ pub struct ProcessingPhase {
     pub current_file: Option<String>,
     pub progress_by_file: HashMap<String, FileProcessingStatus>,
     pub errors: Vec<String>,
+    /// The last whole-file check of each file, kept apart from `progress_by_file` so that
+    /// starting a file again does not forget it. Defaulted so older markers still load.
+    #[serde(default)]
+    pub file_checks: HashMap<String, FileCheck>,
 }
 
 impl Default for ProcessingPhase {
@@ -139,6 +207,7 @@ impl Default for ProcessingPhase {
             current_file: None,
             progress_by_file: HashMap::new(),
             errors: Vec::new(),
+            file_checks: HashMap::new(),
         }
     }
 }
@@ -537,6 +606,69 @@ impl StateMarker {
             status.first_malformed_positions = first_positions.to_vec();
         }
         self.sync_phase_totals();
+    }
+
+    /// Record the kinds of record other than malformed ones that `filename` held.
+    pub fn record_dropped_and_damaged(&mut self, filename: &str, counts: &CheckedCounts) {
+        if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
+            status.empty_records = counts.empty_records;
+            status.records_without_id = counts.records_without_id;
+            status.records_with_replaced_bytes = counts.records_with_replaced_bytes;
+        }
+    }
+
+    /// The checksum of the bytes now on disk for `filename`, once the download pass verified it.
+    pub fn verified_checksum(&self, filename: &str) -> Option<&str> {
+        self.download_phase.downloads_by_file.get(filename).and_then(|status| status.checksum.as_deref())
+    }
+
+    /// The recorded check of `filename`, if it was made on the bytes now on disk by this
+    /// release of the parser. A check of other bytes, of unknown bytes or by another release is
+    /// not returned.
+    pub fn current_file_check(&self, filename: &str, parser_version: &str) -> Option<&FileCheck> {
+        let checksum = self.verified_checksum(filename)?;
+        self.processing_phase
+            .file_checks
+            .get(filename)
+            .filter(|check| check.checksum.eq_ignore_ascii_case(checksum) && check.parser_version == parser_version)
+    }
+
+    /// Record a check of `filename`. Not recorded when the bytes it read are unknown (no verified
+    /// checksum), since it could not be matched to them later.
+    pub fn record_file_check(&mut self, filename: &str, parser_version: &str, counts: Option<CheckedCounts>, defect: Option<String>) -> bool {
+        let Some(checksum) = self.verified_checksum(filename).map(str::to_string) else {
+            return false;
+        };
+        let check = FileCheck { checksum, parser_version: parser_version.to_string(), checked_at: Utc::now(), counts, defect };
+        self.processing_phase.file_checks.insert(filename.to_string(), check);
+        true
+    }
+
+    /// Forget every recorded file check, so each file is read again. Returns how many there were.
+    pub fn forget_file_checks(&mut self) -> usize {
+        let count = self.processing_phase.file_checks.len();
+        self.processing_phase.file_checks.clear();
+        count
+    }
+
+    /// Mark `filename` refused: it cannot be published, for `reason`, which its bytes decide.
+    ///
+    /// The file is Failed, so the version does not complete. `reason` joins
+    /// `processing_phase.errors` only when `first_time`: a refusal repeated from a recorded
+    /// check adds nothing new, and every retry would otherwise grow the list.
+    pub fn refuse_file(&mut self, filename: &str, reason: &str, first_time: bool) {
+        let status = self.processing_phase.progress_by_file.entry(filename.to_string()).or_default();
+        status.status = PhaseStatus::Failed;
+        status.completed_at = None;
+        if self.processing_phase.current_file.as_deref() == Some(filename) {
+            self.processing_phase.current_file = None;
+        }
+        if let Some(data_type) = extract_data_type(filename) {
+            self.summary.files_by_type.insert(data_type, PhaseStatus::Failed);
+        }
+        if first_time {
+            self.processing_phase.errors.push(reason.to_string());
+        }
     }
 
     /// Sync processing and publishing phase totals from per-file progress

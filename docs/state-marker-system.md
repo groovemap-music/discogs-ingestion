@@ -84,6 +84,22 @@ When a file's parse finishes, `processing_phase.progress_by_file[file]` records
 `records_extracted`) and `first_malformed_positions` (the decompressed byte positions of
 the first five), and `processing_phase.malformed_records` holds the sum over all files.
 They are recorded whether or not the file completes. A file with more than
-`DISCOGS_MAX_MALFORMED_RECORDS` (default 0) stays pending and adds the reason to
+`DISCOGS_MAX_MALFORMED_RECORDS` (default 0) is refused (status `failed`) and adds the reason to
 `processing_phase.errors`. Markers written before these fields existed load with them as
 0. See [Malformed records](extraction.md#malformed-records).
+
+The same entry records `empty_records`, `records_without_id` (both dropped, not counted as
+malformed) and `records_with_replaced_bytes` (published with U+FFFD). See
+[Empty records, records without an id, and replaced bytes](extraction.md#empty-records-records-without-an-id-and-replaced-bytes).
+
+## File checks
+
+`processing_phase.file_checks[file]` records the last check of each file, made before any of
+it is published: `checksum` (the verified SHA-256 of the bytes checked), `parser_version`
+(the release that checked them), `checked_at`, and either `counts` (records, malformed,
+empty, without an id, with replaced bytes) or `defect` (why the bytes could not be read to
+the end). It is reused while the file's checksum and the release are unchanged, so a refused
+file is not read again and a passed one is not checked twice; a refused file shows as
+`failed` in `progress_by_file`. A triggered run forgets every check. A forced reprocess
+starts a new marker without them. Markers written before this field existed load with none.
+See [Checked before publishing](extraction.md#checked-before-publishing).

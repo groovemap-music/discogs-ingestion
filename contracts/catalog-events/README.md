@@ -15,16 +15,17 @@ reviewed immutable commit rather than editing generated output.
 
 ## Control event skipped counts
 
-`file_complete` carries `skipped_lines`: the file's malformed records, which held an XML
-error and so were dropped and never published. `total_processed` counts only the records
-that were sent. `extraction_complete` carries `skipped_line_counts`, the same count per
+`file_complete` carries `skipped_lines`: the file's records that were dropped and never
+published because of what they hold: malformed records, which held an XML error, and record
+elements with no fields or no id. `total_processed` counts only the records that were sent. `extraction_complete` carries `skipped_line_counts`, the same count per
 entity type, beside `record_counts`. The names are shared with the MusicBrainz producer,
 whose unit is an unparsable JSONL line, so a consumer reads one shape from both sources:
 for both, the field counts source records that were lost before publication.
 
 A file with more malformed records than the producer's `DISCOGS_MAX_MALFORMED_RECORDS`
-(default 0) fails and sends neither event, so under the default both counts are 0; a
-non-zero count means an operator raised the limit and accepted the loss.
+(default 0) fails and sends neither event, and publishes none of its records. Under the
+default a non-zero count is therefore only records with no fields or no id, which never fail
+a file; otherwise an operator raised the limit and accepted the loss.
 `extraction_complete` is never sent with a zero or missing `record_counts` entry for a type
 it is sent to.
 
