@@ -22,6 +22,10 @@ SOURCE = "discogs"
 # reads one shape from both sources.
 SKIPPED_LINES_FIELD = "skipped_lines"
 SKIPPED_LINE_COUNTS_FIELD = "skipped_line_counts"
+# Additive v1 fields for the records the data-quality skip rules dropped: they parsed but were
+# not sent, so `total_processed` and `record_counts` leave them out and these report them.
+RULE_SKIPPED_RECORDS_FIELD = "rule_skipped_records"
+RULE_SKIPPED_RECORD_COUNTS_FIELD = "rule_skipped_record_counts"
 # Additive v1 envelope field on data events: the dump version (YYYYMMDD) the record came from,
 # equal to the run's extraction_complete version. Named as the MusicBrainz producer names it.
 DUMP_VERSION_FIELD = "dump_version"
@@ -84,6 +88,8 @@ pub const CONTRACT_VERSION: u32 = {manifest["version"]};
 pub const SOURCE: &str = {json.dumps(SOURCE)};
 pub const SKIPPED_LINES_FIELD: &str = {json.dumps(SKIPPED_LINES_FIELD)};
 pub const SKIPPED_LINE_COUNTS_FIELD: &str = {json.dumps(SKIPPED_LINE_COUNTS_FIELD)};
+pub const RULE_SKIPPED_RECORDS_FIELD: &str = {json.dumps(RULE_SKIPPED_RECORDS_FIELD)};
+pub const RULE_SKIPPED_RECORD_COUNTS_FIELD: &str = {json.dumps(RULE_SKIPPED_RECORD_COUNTS_FIELD)};
 pub const AMQP_EXCHANGE_TYPE: &str = {json.dumps(manifest["exchange"]["kind"])};
 pub const EXCHANGE_PREFIX_ENV: &str = {json.dumps(source["exchange_prefix_env"])};
 pub const DEFAULT_EXCHANGE_PREFIX: &str = {json.dumps(source["default_exchange_prefix"])};
@@ -103,6 +109,8 @@ CONTRACT_VERSION = {manifest["version"]}
 SOURCE = {json.dumps(SOURCE)}
 SKIPPED_LINES_FIELD = {json.dumps(SKIPPED_LINES_FIELD)}
 SKIPPED_LINE_COUNTS_FIELD = {json.dumps(SKIPPED_LINE_COUNTS_FIELD)}
+RULE_SKIPPED_RECORDS_FIELD = {json.dumps(RULE_SKIPPED_RECORDS_FIELD)}
+RULE_SKIPPED_RECORD_COUNTS_FIELD = {json.dumps(RULE_SKIPPED_RECORD_COUNTS_FIELD)}
 AMQP_EXCHANGE_TYPE = {json.dumps(manifest["exchange"]["kind"])}
 ENTITY_TYPES = {json.dumps(source["entities"])}
 CONSUMERS = {json.dumps(sorted(manifest["consumers"]))}
@@ -142,12 +150,13 @@ def render_all() -> dict[Path, str]:
         ROOT / "src" / "generated" / "catalog_contract.rs": render_rust(manifest),
         CONTRACT_ROOT / "fixtures" / "file-complete.json": json_text({
             "type": "file_complete", "data_type": "artists", "file": "contract-artists.xml.gz",
-            "timestamp": "2000-01-01T00:00:00Z", "total_processed": 1, SKIPPED_LINES_FIELD: 0,
+            "timestamp": "2000-01-01T00:00:00Z", "total_processed": 1, SKIPPED_LINES_FIELD: 0, RULE_SKIPPED_RECORDS_FIELD: 0,
         }),
         CONTRACT_ROOT / "fixtures" / "extraction-complete.json": json_text({
             "type": "extraction_complete", "version": fixture_dump_version,
             "started_at": "2000-01-01T00:00:00Z", "timestamp": "2000-01-01T00:00:01Z",
             "record_counts": {"artists": 1}, SKIPPED_LINE_COUNTS_FIELD: {"artists": 0},
+            RULE_SKIPPED_RECORD_COUNTS_FIELD: {"artists": 0},
         }),
     }
     for name, payload in definition["fixture_payloads"].items():
@@ -169,6 +178,8 @@ def schema_errors() -> list[str]:
         ("data", DUMP_VERSION_FIELD),
         ("file_complete", SKIPPED_LINES_FIELD),
         ("extraction_complete", SKIPPED_LINE_COUNTS_FIELD),
+        ("file_complete", RULE_SKIPPED_RECORDS_FIELD),
+        ("extraction_complete", RULE_SKIPPED_RECORD_COUNTS_FIELD),
     ):
         definition = schema["$defs"][event]
         if field not in definition["properties"]:

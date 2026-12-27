@@ -101,6 +101,11 @@ pub struct FileProcessingStatus {
     /// Published records whose text had invalid UTF-8 bytes replaced by U+FFFD.
     #[serde(default)]
     pub records_with_replaced_bytes: u64,
+    /// Records the data-quality skip rules dropped from this file. They parsed, so they are
+    /// not in `malformed_records` and not in `records_extracted`, which counts the records
+    /// published.
+    #[serde(default)]
+    pub rule_skipped_records: u64,
 }
 
 impl FileProcessingStatus {
@@ -169,6 +174,7 @@ impl Default for FileProcessingStatus {
             empty_records: 0,
             records_without_id: 0,
             records_with_replaced_bytes: 0,
+            rule_skipped_records: 0,
         }
     }
 }
@@ -577,6 +583,9 @@ impl StateMarker {
     }
 
     /// Mark a file processing as completed
+    ///
+    /// `records` is the number of records published: the parsed ones, less those the
+    /// data-quality skip rules dropped (see [`Self::record_rule_skipped`]).
     pub fn complete_file_processing(&mut self, filename: &str, records: u64) {
         if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
             status.status = PhaseStatus::Completed;
@@ -606,6 +615,13 @@ impl StateMarker {
             status.first_malformed_positions = first_positions.to_vec();
         }
         self.sync_phase_totals();
+    }
+
+    /// Record the records the data-quality skip rules dropped from `filename`.
+    pub fn record_rule_skipped(&mut self, filename: &str, rule_skipped: u64) {
+        if let Some(status) = self.processing_phase.progress_by_file.get_mut(filename) {
+            status.rule_skipped_records = rule_skipped;
+        }
     }
 
     /// Record the kinds of record other than malformed ones that `filename` held.

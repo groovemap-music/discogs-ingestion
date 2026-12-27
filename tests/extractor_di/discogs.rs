@@ -1703,7 +1703,7 @@ async fn test_malformed_records_within_a_raised_limit_are_reported_in_file_compl
     mock_mq
         .expect_send_file_complete()
         .withf(|data_type, file, total_processed, skipped_lines| {
-            *data_type == DataType::Artists && file == MALFORMED_ARTISTS_FILE && *total_processed == 2 && *skipped_lines == 1
+            *data_type == DataType::Artists && file == MALFORMED_ARTISTS_FILE && *total_processed == 2 && skipped_lines.lines == 1
         })
         .times(1)
         .returning(|_, _, _, _| Ok(()));
@@ -1734,7 +1734,7 @@ async fn test_clean_file_reports_zero_skipped_lines() {
     let mut mock_mq = malformed_mock_mq();
     mock_mq
         .expect_send_file_complete()
-        .withf(|_, _, total, skipped| *total == 1 && *skipped == 0)
+        .withf(|_, _, total, skipped| *total == 1 && skipped.lines == 0 && skipped.rules == 0)
         .times(1)
         .returning(|_, _, _, _| Ok(()));
     let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
@@ -1769,7 +1769,7 @@ async fn run_discogs(
     let mut mock_mq = malformed_mock_mq();
     mock_mq.expect_send_file_complete().returning(|_, _, _, _| Ok(()));
     mock_mq.expect_send_extraction_complete().returning(move |_version, _started, records, skipped, _types| {
-        sent_clone.lock().unwrap().push((records, skipped));
+        sent_clone.lock().unwrap().push((records, skipped.lines));
         Ok(())
     });
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });
@@ -1950,4 +1950,66 @@ skip_records:
     assert_eq!(sent, 1);
     let (result, _, _) = run_with_declared(Some(1), Some(rules)).await;
     assert!(result.is_err(), "the skipped record is still parsed, so declaring 1 must fail");
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Records the skip rules drop (F4 of the 2026-12-26 re-judge). `total_processed` and
+// `record_counts` hold the records sent, as the contract says; the skipped ones are
+// announced in `rule_skipped_records` and `rule_skipped_record_counts`.
+// ──────────────────────────────────────────────────────────────────────────────
+
+const RULED_ARTISTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<artists>
+<artist><id>1</id><name>One</name><profile>fine</profile></artist>
+<artist><id>2</id><name>Two</name><profile>DO NOT USE</profile></artist>
+<artist><id>3</id><name>Three</name><profile>fine</profile></artist>
+<artist><id>4</id><name>Four</name><profile>DO NOT USE</profile></artist>
+<artist><id>5</id><name>Five</name><profile>fine</profile></artist>
+</artists>"#;
+
+#[tokio::test]
+async fn test_announced_counts_equal_published_records_when_skip_rules_drop_some() {
+    use std::sync::Mutex as StdMutex;
+
+    let temp_dir = TempDir::new().unwrap();
+    create_gzipped_xml_file(temp_dir.path(), MALFORMED_ARTISTS_FILE, RULED_ARTISTS);
+    let rules_path = temp_dir.path().join("rules.yaml");
+    std::fs::write(&rules_path, "skip_records:\n  artists:\n    - field: profile\n      contains: \"DO NOT USE\"\n      reason: junk\n").unwrap();
+    let rules = Arc::new(CompiledRulesConfig::compile(RulesConfig::load(&rules_path).unwrap()).unwrap());
+
+    let config = Arc::new(test_config(temp_dir.path()));
+    let state = Arc::new(RwLock::new(ExtractorState::default()));
+    let state_marker = Arc::new(Mutex::new(StateMarker::new("20260101".to_string())));
+    let marker_path = temp_dir.path().join("marker.json");
+
+    let published = Arc::new(StdMutex::new(0u64));
+    let announced = Arc::new(StdMutex::new(None));
+    let mut mock_mq = MockMessagePublisher::new();
+    mock_mq.expect_setup_exchange().returning(|_| Ok(()));
+    let published_clone = published.clone();
+    mock_mq.expect_publish_batch().returning(move |batch, _| {
+        *published_clone.lock().unwrap() += batch.len() as u64;
+        Ok(())
+    });
+    let announced_clone = announced.clone();
+    mock_mq.expect_send_file_complete().times(1).returning(move |_, _, total, skipped| {
+        *announced_clone.lock().unwrap() = Some((total, skipped));
+        Ok(())
+    });
+    mock_mq.expect_close().times(..).returning(|| Ok(()));
+    let mq: Arc<dyn discogs_ingestion::message_queue::MessagePublisher> = Arc::new(mock_mq);
+
+    process_single_file(MALFORMED_ARTISTS_FILE, config, state, state_marker.clone(), marker_path, mq, Some(rules))
+        .await
+        .unwrap();
+
+    let (total, skipped) = announced.lock().unwrap().expect("file_complete was sent");
+    assert_eq!(*published.lock().unwrap(), 3, "three records pass the rules");
+    assert_eq!(total, *published.lock().unwrap(), "total_processed equals the records published");
+    assert_eq!((skipped.lines, skipped.rules), (0, 2), "the rule-skipped records are reported in a field of their own");
+
+    // The extraction_complete counts come from the marker: they must agree too.
+    let marker = state_marker.lock().await;
+    let status = &marker.processing_phase.progress_by_file[MALFORMED_ARTISTS_FILE];
+    assert_eq!((status.records_extracted, status.rule_skipped_records), (3, 2));
 }

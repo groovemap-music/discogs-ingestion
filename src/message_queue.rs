@@ -125,6 +125,24 @@ fn check_confirmation(exchange_name: &str, acked: bool, returned: Option<(u16, S
     Ok(())
 }
 
+/// The records a file did not send, by cause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileSkips {
+    /// Malformed, empty and id-less records: `skipped_lines`.
+    pub lines: u64,
+    /// Records the data-quality skip rules dropped: `rule_skipped_records`.
+    pub rules: u64,
+}
+
+/// Per data type name, the records an extraction did not send, by cause.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtractionSkips {
+    /// `skipped_line_counts`.
+    pub lines: std::collections::HashMap<String, u64>,
+    /// `rule_skipped_record_counts`.
+    pub rules: std::collections::HashMap<String, u64>,
+}
+
 #[cfg_attr(feature = "test-support", mockall::automock)]
 #[async_trait]
 pub trait MessagePublisher: Send + Sync {
@@ -133,13 +151,13 @@ pub trait MessagePublisher: Send + Sync {
     async fn publish_batch(&self, messages: Vec<DataMessage>, data_type: DataType) -> Result<()>;
     /// Announce a file as extracted. `skipped_lines` is the file's malformed records, dropped
     /// and never published.
-    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()>;
+    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped: FileSkips) -> Result<()>;
     async fn send_extraction_complete(
         &self,
         version: &str,
         started_at: chrono::DateTime<chrono::Utc>,
         record_counts: std::collections::HashMap<String, u64>,
-        skipped_line_counts: std::collections::HashMap<String, u64>,
+        skipped: ExtractionSkips,
         data_types: &[DataType],
     ) -> Result<()>;
     async fn close(&self) -> Result<()>;
@@ -528,20 +546,22 @@ impl MessagePublisher for MessageQueue {
         .await
     }
 
-    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()> {
+    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped: FileSkips) -> Result<()> {
+        let FileSkips { lines: skipped_lines, rules: rule_skipped_records } = skipped;
         let message = FileCompleteMessage {
             data_type: data_type.to_string(),
             timestamp: chrono::Utc::now(),
             total_processed,
             file: file_name.to_string(),
             skipped_lines,
+            rule_skipped_records,
         };
 
         self.publish(Message::FileComplete(message), data_type).await?;
 
         info!(
-            "🎉 File processing complete for {}! Total records processed: {}, malformed records skipped: {}",
-            data_type, total_processed, skipped_lines
+            "🎉 File processing complete for {}! Records sent: {}, dropped records not sent: {}, skipped by rules: {}",
+            data_type, total_processed, skipped_lines, rule_skipped_records
         );
 
         Ok(())
@@ -552,11 +572,17 @@ impl MessagePublisher for MessageQueue {
         version: &str,
         started_at: chrono::DateTime<chrono::Utc>,
         record_counts: std::collections::HashMap<String, u64>,
-        skipped_line_counts: std::collections::HashMap<String, u64>,
+        skipped: ExtractionSkips,
         data_types: &[DataType],
     ) -> Result<()> {
-        let message =
-            ExtractionCompleteMessage { version: version.to_string(), timestamp: chrono::Utc::now(), started_at, record_counts, skipped_line_counts };
+        let message = ExtractionCompleteMessage {
+            version: version.to_string(),
+            timestamp: chrono::Utc::now(),
+            started_at,
+            record_counts,
+            skipped_line_counts: skipped.lines,
+            rule_skipped_record_counts: skipped.rules,
+        };
 
         // Publish to specified data type exchanges so every consumer queue receives it
         // Attempt all exchanges before returning, so a single failure doesn't prevent

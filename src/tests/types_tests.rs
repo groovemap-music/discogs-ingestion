@@ -222,6 +222,7 @@ fn test_file_complete_message() {
         data_type: "artists".to_string(),
         timestamp: Utc::now(),
         total_processed: 1000,
+        rule_skipped_records: 0,
         file: "test.xml".to_string(),
         skipped_lines: 0,
     };
@@ -249,6 +250,7 @@ fn test_message_enum_file_complete() {
         data_type: "labels".to_string(),
         timestamp: Utc::now(),
         total_processed: 500,
+        rule_skipped_records: 0,
         file: "test.xml".to_string(),
         skipped_lines: 0,
     };
@@ -272,6 +274,7 @@ fn test_message_enum_extraction_complete() {
         started_at: Utc::now(),
         record_counts,
         skipped_line_counts: std::collections::HashMap::new(),
+        rule_skipped_record_counts: Default::default(),
     };
 
     let message = Message::ExtractionComplete(msg);
@@ -296,6 +299,7 @@ fn test_extraction_complete_serialization_format() {
         started_at: Utc::now(),
         record_counts,
         skipped_line_counts: std::collections::HashMap::new(),
+        rule_skipped_record_counts: Default::default(),
     };
 
     let message = Message::ExtractionComplete(msg);
@@ -358,6 +362,7 @@ fn test_control_events_carry_the_contract_skipped_fields() {
         data_type: "artists".to_string(),
         timestamp: Utc::now(),
         total_processed: 9,
+        rule_skipped_records: 0,
         file: "discogs_20260101_artists.xml.gz".to_string(),
         skipped_lines: 1,
     });
@@ -370,6 +375,7 @@ fn test_control_events_carry_the_contract_skipped_fields() {
         started_at: Utc::now(),
         record_counts: [("artists".to_string(), 9)].into(),
         skipped_line_counts: [("artists".to_string(), 1)].into(),
+        rule_skipped_record_counts: Default::default(),
     });
     let value = serde_json::to_value(&completion).unwrap();
     assert_eq!(value[SKIPPED_LINE_COUNTS_FIELD]["artists"], 1);

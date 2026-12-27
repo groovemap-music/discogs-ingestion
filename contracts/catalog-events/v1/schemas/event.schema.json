@@ -35,6 +35,13 @@
           },
           "type": "object"
         },
+        "rule_skipped_record_counts": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "object"
+        },
         "skipped_line_counts": {
           "additionalProperties": {
             "minimum": 0,
@@ -76,6 +83,10 @@
         "file": {
           "minLength": 1,
           "type": "string"
+        },
+        "rule_skipped_records": {
+          "minimum": 0,
+          "type": "integer"
         },
         "skipped_lines": {
           "minimum": 0,

@@ -209,6 +209,11 @@ and a `warning` summary gives the counts. They are reported in the state marker 
 `empty_records`, `records_without_id` and `records_with_replaced_bytes`, on `GET /health` as
 the objects of the same names (per entity and in total), and on `GET /metrics` as
 `empty_records_total`, `records_without_id_total` and `records_with_replaced_bytes_total`.
+Records that the data-quality skip rules drop (`DATA_QUALITY_RULES`) are not in
+`total_processed` or `record_counts`, which count the records sent. They are announced
+apart, in `file_complete` as `rule_skipped_records` and in `extraction_complete` as
+`rule_skipped_record_counts`, and kept in the state marker as `rule_skipped_records` per file.
+
 The dropped ones also count in `skipped_lines` and `skipped_line_counts`, since they are
 records of the file that were not sent, and as present in the file for a declared count.
 

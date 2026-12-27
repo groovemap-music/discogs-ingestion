@@ -2,7 +2,8 @@
 
 `dump_version` (data), `skipped_lines` (file_complete) and `skipped_line_counts`
 (extraction_complete) must stay declared, so consumers read their type from the schema, and
-optional, so an event published before each existed still validates.
+optional, so an event published before each existed still validates. The same holds for
+`rule_skipped_records` and `rule_skipped_record_counts`.
 """
 
 from __future__ import annotations
