@@ -36,6 +36,7 @@ fn test_file_complete_message_serialization() {
         total_processed: 100,
         file: "test.xml.gz".to_string(),
         skipped_lines: 0,
+        rule_skipped_records: 0,
     };
 
     let serialized = serde_json::to_string(&message).unwrap();
@@ -63,6 +64,7 @@ fn test_message_enum_file_complete_variant() {
         total_processed: 50,
         file: "test.xml".to_string(),
         skipped_lines: 0,
+        rule_skipped_records: 0,
     };
 
     let message = Message::FileComplete(fc_msg);
@@ -121,8 +123,14 @@ fn test_file_complete_message_timestamp() {
     use chrono::Utc;
 
     let now = Utc::now();
-    let message =
-        FileCompleteMessage { data_type: "test".to_string(), timestamp: now, total_processed: 42, file: "file.xml".to_string(), skipped_lines: 0 };
+    let message = FileCompleteMessage {
+        data_type: "test".to_string(),
+        timestamp: now,
+        total_processed: 42,
+        file: "file.xml".to_string(),
+        skipped_lines: 0,
+        rule_skipped_records: 0,
+    };
 
     let serialized = serde_json::to_string(&message).unwrap();
     let deserialized: FileCompleteMessage = serde_json::from_str(&serialized).unwrap();
@@ -209,6 +217,7 @@ fn test_message_enum_tagged() {
         total_processed: 1,
         file: "test.xml".to_string(),
         skipped_lines: 0,
+        rule_skipped_records: 0,
     };
     let message = Message::FileComplete(fc_msg);
     let json_str = serde_json::to_string(&message).unwrap();
@@ -235,6 +244,7 @@ fn test_file_complete_message_serialization_fields() {
         total_processed: 999,
         file: "test_file.xml.gz".to_string(),
         skipped_lines: 0,
+        rule_skipped_records: 0,
     };
 
     let json_value = serde_json::to_value(&msg).unwrap();
@@ -353,6 +363,7 @@ fn test_file_complete_message_with_zero_processed() {
         total_processed: 0,
         file: "empty.xml".to_string(),
         skipped_lines: 0,
+        rule_skipped_records: 0,
     };
 
     let serialized = serde_json::to_string(&msg).unwrap();
@@ -369,6 +380,7 @@ fn test_file_complete_message_with_large_count() {
         total_processed: 1_000_000_000, // 1 billion
         file: "large.xml.gz".to_string(),
         skipped_lines: 0,
+        rule_skipped_records: 0,
     };
 
     let serialized = serde_json::to_string(&msg).unwrap();

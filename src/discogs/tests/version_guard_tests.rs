@@ -74,7 +74,7 @@ impl MessagePublisher for RecordingPublisher {
         Ok(())
     }
 
-    async fn send_file_complete(&self, _data_type: DataType, file_name: &str, _total: u64, _skipped: u64) -> Result<()> {
+    async fn send_file_complete(&self, _data_type: DataType, file_name: &str, _total: u64, _skipped: FileSkips) -> Result<()> {
         self.0.file_completes.lock().unwrap().push(file_name.to_string());
         Ok(())
     }
@@ -84,7 +84,7 @@ impl MessagePublisher for RecordingPublisher {
         version: &str,
         _started_at: chrono::DateTime<chrono::Utc>,
         _record_counts: HashMap<String, u64>,
-        _skipped_line_counts: HashMap<String, u64>,
+        _skipped: ExtractionSkips,
         _data_types: &[DataType],
     ) -> Result<()> {
         self.0.completions.lock().unwrap().push(version.to_string());

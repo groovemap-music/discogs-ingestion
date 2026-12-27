@@ -898,3 +898,20 @@ fn interrupted_run_is_not_reported_as_complete_or_failed() {
     assert!(!out.contains("ERROR"), "{out}");
     assert!(out.contains("interrupted"), "{out}");
 }
+
+/// `record_counts` holds the records sent and `rule_skipped_record_counts` the ones the skip
+/// rules dropped, so a consumer can match what it received to what was announced.
+#[test]
+fn completion_counts_report_sent_and_rule_skipped_records_apart() {
+    let file = "discogs_20260101_artists.xml.gz";
+    let mut marker = StateMarker::new("20260101".to_string());
+    marker.start_processing(1);
+    marker.start_file_processing(file);
+    marker.record_rule_skipped(file, 2);
+    marker.complete_file_processing(file, 3);
+
+    let counts = completion_counts(&marker, &[DataType::Artists]).unwrap();
+    assert_eq!(counts.records.get("artists"), Some(&3));
+    assert_eq!(counts.rule_skipped.get("artists"), Some(&2));
+    assert_eq!(counts.skipped_lines.get("artists"), Some(&0), "rule-skipped records are not malformed ones");
+}

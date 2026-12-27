@@ -12,7 +12,7 @@ use discogs_ingestion::config::ExtractorConfig;
 use discogs_ingestion::discogs::downloader::DataSource;
 use discogs_ingestion::discogs::{RunRequest, process_discogs_run};
 use discogs_ingestion::extractor::{ExtractionStatus, ExtractorState, MessageQueueFactory};
-use discogs_ingestion::message_queue::MessagePublisher;
+use discogs_ingestion::message_queue::{ExtractionSkips, FileSkips, MessagePublisher};
 use discogs_ingestion::state_marker::{PhaseStatus, StateMarker};
 use discogs_ingestion::types::{DataMessage, DataType, Message, S3FileInfo};
 use flate2::Compression;
@@ -145,11 +145,11 @@ impl MessagePublisher for Broker {
         Ok(())
     }
 
-    async fn send_file_complete(&self, _data_type: DataType, _file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()> {
+    async fn send_file_complete(&self, _data_type: DataType, _file_name: &str, total_processed: u64, skipped: FileSkips) -> Result<()> {
         if self.fail_file_complete.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("broker went away");
         }
-        self.file_completes.lock().unwrap().push((total_processed, skipped_lines));
+        self.file_completes.lock().unwrap().push((total_processed, skipped.lines));
         Ok(())
     }
 
@@ -158,7 +158,7 @@ impl MessagePublisher for Broker {
         _version: &str,
         _started_at: chrono::DateTime<chrono::Utc>,
         _record_counts: HashMap<String, u64>,
-        _skipped_line_counts: HashMap<String, u64>,
+        _skipped: ExtractionSkips,
         _data_types: &[DataType],
     ) -> Result<()> {
         Ok(())

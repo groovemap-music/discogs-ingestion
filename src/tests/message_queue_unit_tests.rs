@@ -17,6 +17,7 @@ fn create_test_file_complete() -> FileCompleteMessage {
         data_type: "artists".to_string(),
         timestamp: chrono::Utc::now(),
         total_processed: 100,
+        rule_skipped_records: 0,
         file: "test.xml.gz".to_string(),
         skipped_lines: 0,
     }
@@ -124,6 +125,7 @@ fn test_file_complete_message_fields() {
         data_type: "labels".to_string(),
         timestamp: chrono::Utc::now(),
         total_processed: 12345,
+        rule_skipped_records: 0,
         file: "discogs_20241201_labels.xml.gz".to_string(),
         skipped_lines: 0,
     };

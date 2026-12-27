@@ -22,6 +22,14 @@ entity type, beside `record_counts`. The names are shared with the MusicBrainz p
 whose unit is an unparsable JSONL line, so a consumer reads one shape from both sources:
 for both, the field counts source records that were lost before publication.
 
+Records the data-quality skip rules drop (`DATA_QUALITY_RULES`) parsed fine, so they are not
+in `skipped_lines`; they are also not sent, so they are not in `total_processed` or
+`record_counts`. `file_complete` carries them as `rule_skipped_records`, and
+`extraction_complete` per entity type as `rule_skipped_record_counts`. Both fields are
+additive within v1 and default to 0 or empty when absent. So `total_processed` always equals
+the data events published for the file, and a consumer can compare what it received with
+what was announced.
+
 A file with more malformed records than the producer's `DISCOGS_MAX_MALFORMED_RECORDS`
 (default 0) fails and sends neither event, and publishes none of its records. Under the
 default a non-zero count is therefore only records with no fields or no id, which never fail

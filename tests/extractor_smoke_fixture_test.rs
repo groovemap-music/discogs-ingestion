@@ -4,7 +4,7 @@ use chrono::Utc;
 use discogs_ingestion::config::ExtractorConfig;
 use discogs_ingestion::discogs::local_manifest::LocalManifestSource;
 use discogs_ingestion::extractor::{ExtractorState, MessageQueueFactory, process_discogs_data};
-use discogs_ingestion::message_queue::MessagePublisher;
+use discogs_ingestion::message_queue::{ExtractionSkips, FileSkips, MessagePublisher};
 use discogs_ingestion::types::{DataMessage, DataType, ExtractionCompleteMessage, FileCompleteMessage, Message};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -69,13 +69,14 @@ impl MessagePublisher for CapturingPublisher {
         Ok(())
     }
 
-    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped_lines: u64) -> Result<()> {
+    async fn send_file_complete(&self, data_type: DataType, file_name: &str, total_processed: u64, skipped: FileSkips) -> Result<()> {
         self.push(&Message::FileComplete(FileCompleteMessage {
             data_type: data_type.to_string(),
             timestamp: Utc::now(),
             total_processed,
             file: file_name.to_string(),
-            skipped_lines,
+            skipped_lines: skipped.lines,
+            rule_skipped_records: skipped.rules,
         }))
     }
 
@@ -84,7 +85,7 @@ impl MessagePublisher for CapturingPublisher {
         version: &str,
         started_at: chrono::DateTime<Utc>,
         record_counts: HashMap<String, u64>,
-        skipped_line_counts: HashMap<String, u64>,
+        skipped: ExtractionSkips,
         data_types: &[DataType],
     ) -> Result<()> {
         self.completions.lock().unwrap().push((version.to_string(), data_types.to_vec()));
@@ -93,7 +94,8 @@ impl MessagePublisher for CapturingPublisher {
             timestamp: Utc::now(),
             started_at,
             record_counts,
-            skipped_line_counts,
+            skipped_line_counts: skipped.lines,
+            rule_skipped_record_counts: skipped.rules,
         }))
     }
 

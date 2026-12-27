@@ -138,6 +138,7 @@ fn test_message_serialization_file_complete() {
         data_type: "artists".to_string(),
         timestamp: chrono::Utc::now(),
         total_processed: 100,
+        rule_skipped_records: 0,
         file: "test.xml".to_string(),
         skipped_lines: 0,
     };
@@ -193,6 +194,7 @@ fn test_extraction_complete_message_roundtrip() {
         started_at: chrono::Utc::now(),
         record_counts: record_counts.clone(),
         skipped_line_counts: std::collections::HashMap::new(),
+        rule_skipped_record_counts: Default::default(),
     };
 
     let message = Message::ExtractionComplete(msg);
@@ -235,6 +237,7 @@ fn test_file_complete_message_serialization_format() {
         data_type: "artists".to_string(),
         timestamp: chrono::Utc::now(),
         total_processed: 42,
+        rule_skipped_records: 0,
         file: "discogs_20250101_artists.xml.gz".to_string(),
         skipped_lines: 0,
     };

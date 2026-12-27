@@ -27,7 +27,7 @@ use tokio::time::{Duration, sleep};
 use tracing::{Instrument, debug, error, info, warn};
 
 use crate::config::ExtractorConfig;
-use crate::message_queue::MessagePublisher;
+use crate::message_queue::{ExtractionSkips, FileSkips, MessagePublisher};
 use crate::runtime::{
     BatcherConfig, CheckSchedule, ExtractionStatus, ExtractorState, MessageQueueFactory, initial_run_outcome, message_batcher, message_publisher,
     progress_reporter, reset_status_after_failed_check, spawn_shutdown_flag_monitor, wait_for_trigger,
@@ -316,7 +316,16 @@ pub async fn process_discogs_run(
                 Err(e) => error!("❌ Not sending extraction_complete: {:#}", e),
                 Ok(counts) => match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
                     Ok(mq) => {
-                        match mq.send_extraction_complete(&version, processing_started_at, counts.records, counts.skipped_lines, &data_types).await {
+                        match mq
+                            .send_extraction_complete(
+                                &version,
+                                processing_started_at,
+                                counts.records,
+                                ExtractionSkips { lines: counts.skipped_lines, rules: counts.rule_skipped },
+                                &data_types,
+                            )
+                            .await
+                        {
                             Ok(_) => sent = true,
                             Err(e) => error!("❌ Failed to send extraction_complete message: {:#}", e),
                         }
@@ -493,8 +502,15 @@ pub async fn process_discogs_run(
                 }
                 Ok(counts) => match mq_factory.create(&config.amqp_connection, &config.discogs_exchange_prefix).await {
                     Ok(mq) => {
-                        if let Err(e) =
-                            mq.send_extraction_complete(&version, processing_started_at, counts.records, counts.skipped_lines, &data_types).await
+                        if let Err(e) = mq
+                            .send_extraction_complete(
+                                &version,
+                                processing_started_at,
+                                counts.records,
+                                ExtractionSkips { lines: counts.skipped_lines, rules: counts.rule_skipped },
+                                &data_types,
+                            )
+                            .await
                         {
                             error!("❌ Failed to send extraction_complete message: {:#}", e);
                             success = false;
@@ -896,7 +912,7 @@ pub async fn process_file(
         // rules and no-rules pipelines.
         let (normalized_sender, normalized_receiver) = mpsc::channel::<DataMessage>(config.queue_size);
 
-        let summary = if let Some(rules) = compiled_rules {
+        let (summary, rule_skipped) = if let Some(rules) = compiled_rules {
             let (validated_sender, validated_receiver) = mpsc::channel::<DataMessage>(config.queue_size);
             let rules = rules.clone();
             let discogs_root = config.discogs_root.clone();
@@ -961,7 +977,8 @@ pub async fn process_file(
                 info!("{}", report.format_summary(&version_for_report));
             }
 
-            summary
+            let rule_skipped = report.skipped.get(data_type.as_str()).map_or(0, |skipped| skipped.len() as u64);
+            (summary, rule_skipped)
         } else {
             // parser -> normalizer (normalize + hash) -> batcher — no validator, but normalization
             // and hashing still happen so consumers receive the same shape as the rules path.
@@ -1001,10 +1018,16 @@ pub async fn process_file(
             batcher_handle.await??;
             publisher_handle.await??;
 
-            summary
+            (summary, 0)
         };
 
-        let total_count = summary.records;
+        // `summary.records` is what the parser handed on; the skip rules then dropped some.
+        // The contract counts only the records sent, so the rule-skipped ones are announced
+        // apart from `total_processed`.
+        let total_count = summary
+            .records
+            .checked_sub(rule_skipped)
+            .with_context(|| format!("{file_name}: the skip rules dropped {rule_skipped} records, more than the {} parsed", summary.records))?;
         let counts = checked_counts(&summary);
 
         // The publishing pass read what the check read, or the file or the parser changed in
@@ -1030,6 +1053,7 @@ pub async fn process_file(
             let mut marker = state_marker.lock().await;
             marker.record_malformed_records(file_name, summary.malformed_records, &summary.first_malformed_positions);
             marker.record_dropped_and_damaged(file_name, &counts);
+            marker.record_rule_skipped(file_name, rule_skipped);
         }
         let skipped_records = counts.dropped_records();
 
@@ -1040,7 +1064,8 @@ pub async fn process_file(
         // silently and permanently dropped (the previous "marker first" ordering
         // let an AMQP failure land in the window after the marker was already
         // durably Completed, so a retry would skip the file and never resend).
-        mq.send_file_complete(data_type, file_name, total_count, skipped_records).await?;
+        mq.send_file_complete(data_type, file_name, total_count, FileSkips { lines: skipped_records, rules: rule_skipped })
+            .await?;
 
         // Now that the completion signal has been durably handed off to the
         // broker, mark the file as completed in the state marker.
@@ -1048,7 +1073,10 @@ pub async fn process_file(
             let mut marker = state_marker.lock().await;
             marker.complete_file_processing(file_name, total_count);
             marker.save(&marker_path).await?;
-            info!("✅ Completed file processing in state marker: {} ({} records, {} skipped)", file_name, total_count, skipped_records);
+            info!(
+                "✅ Completed file processing in state marker: {} ({} records sent, {} dropped, {} skipped by rules)",
+                file_name, total_count, skipped_records, rule_skipped
+            );
         }
 
         Ok(total_count)
@@ -1197,6 +1225,8 @@ pub(crate) struct CompletionCounts {
     pub records: HashMap<String, u64>,
     /// `skipped_line_counts`: malformed records dropped, per data type name.
     pub skipped_lines: HashMap<String, u64>,
+    /// `rule_skipped_record_counts`: records the skip rules dropped, per data type name.
+    pub rule_skipped: HashMap<String, u64>,
 }
 
 /// Build the `extraction_complete` counts from the marker's persisted per-file progress.
@@ -1215,6 +1245,7 @@ pub(crate) fn completion_counts(state_marker: &StateMarker, data_types: &[DataTy
         if let Some(dt) = extract_data_type(file_name) {
             counts.records.insert(dt.to_string(), file_state.records_extracted);
             counts.skipped_lines.insert(dt.to_string(), file_state.dropped_records());
+            counts.rule_skipped.insert(dt.to_string(), file_state.rule_skipped_records);
         }
     }
     let empty: Vec<String> = data_types.iter().map(|dt| dt.to_string()).filter(|dt| counts.records.get(dt).copied().unwrap_or(0) == 0).collect();

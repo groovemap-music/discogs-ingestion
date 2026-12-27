@@ -206,6 +206,12 @@ pub struct FileCompleteMessage {
     /// deserializes.
     #[serde(default)]
     pub skipped_lines: u64,
+    /// Records the data-quality skip rules dropped from the file (`DATA_QUALITY_RULES`). They
+    /// parsed fine but were never published, so `total_processed` does not count them:
+    /// `total_processed` is the number of records sent, and with `skipped_lines` and this the
+    /// file's records add up. Additive: defaulted to 0 for a message from before the field.
+    #[serde(default)]
+    pub rule_skipped_records: u64,
 }
 
 /// Extraction complete message — sent once after all files finish processing
@@ -220,6 +226,11 @@ pub struct ExtractionCompleteMessage {
     /// the field existed still deserializes.
     #[serde(default)]
     pub skipped_line_counts: std::collections::HashMap<String, u64>,
+    /// Per entity type, the records the data-quality skip rules dropped: the same count each
+    /// type's `file_complete` carried as `rule_skipped_records`. `record_counts` does not
+    /// include them. Additive: defaulted to empty for a message from before the field.
+    #[serde(default)]
+    pub rule_skipped_record_counts: std::collections::HashMap<String, u64>,
 }
 
 /// File information from S3
