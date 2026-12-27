@@ -1037,10 +1037,15 @@ pub async fn process_file(
                 async move { message_publisher(batch_receiver, mq, data_type, state).await }.instrument(span)
             });
 
-            let summary = parser_handle.await??;
-            normalizer_handle.await??;
-            batcher_handle.await??;
-            publisher_handle.await??;
+            // Join every stage before looking at any result, parser first. A parser that
+            // stopped on a shutdown must not return while the batcher has yet to save the
+            // marker and the publisher has yet to send what was read.
+            let (parser_result, normalizer_result, batcher_result, publisher_result) =
+                tokio::try_join!(parser_handle, normalizer_handle, batcher_handle, publisher_handle)?;
+            let summary = parser_result?;
+            normalizer_result?;
+            batcher_result?;
+            publisher_result?;
 
             (summary, 0)
         };

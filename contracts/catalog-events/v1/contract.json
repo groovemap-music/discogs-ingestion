@@ -10,7 +10,7 @@
   },
   "contract": "groovemap.catalog-events",
   "event_schema": "schemas/event.schema.json",
-  "event_schema_sha256": "786bc742355cb870281737ffae10b1d72bf89fb168d0a6e5097063226753f6ea",
+  "event_schema_sha256": "28600e2a8f4c5ecc975b1b8cb37a3f5d8a13d5d16632a27a02bd3b1a8a09b273",
   "exchange": {
     "kind": "fanout",
     "name_template": "{exchange_prefix}-{entity}"
@@ -149,7 +149,7 @@
             "catno": "PB 41447",
             "entity_type": "1",
             "entity_type_name": "Label",
-            "id": 895,
+            "id": "895",
             "name": "Contract Label"
           }
         ],

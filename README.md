@@ -75,8 +75,11 @@ curl http://localhost:8000/health
 ```
 
 SIGTERM or Ctrl+C starts a graceful stop: the run ends between batches (or at once while it is
-listing or downloading), saves its state marker, and exits, so the next start resumes the file.
-One SIGTERM is enough for a container stop. A second signal exits at once, with status 143 or 130.
+listing or downloading), saves its state marker, and exits. The next start resumes the version:
+files that finished are skipped, the interrupted file is read and sent again from its first
+record (the marker keeps counts, not a position in the file), and an interrupted download is
+fetched again from its first byte. No `file_complete` or `extraction_complete` is sent for what
+was cut short. One SIGTERM is enough for a container stop. A second signal exits at once, with status 143 or 130.
 The service stops with an error at startup when `HEALTH_PORT` cannot be bound.
 
 ## Configuration
