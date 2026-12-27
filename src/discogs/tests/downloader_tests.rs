@@ -1026,10 +1026,11 @@ async fn test_scrape_main_page_non_success_returns_error() {
 }
 
 #[tokio::test]
-async fn test_year_directory_non_success_skipped_other_years_succeed() {
-    // The year-fetch loop walks the two most recent years. If one of them
-    // returns a 500 we should warn-and-continue rather than fail the whole
-    // listing — the other year still gives us a usable file list.
+async fn test_year_directory_non_success_fails_the_listing() {
+    // The year-fetch loop walks the two most recent years. It used to warn and carry on when
+    // one of them answered 500, and pick the newest version left: an older dump, which a run
+    // then published as the current one (re-judge 2026-12-26, F1). A year that cannot be
+    // read now fails the listing, so the check is retried instead.
     let temp_dir = TempDir::new().unwrap();
     let mut server = mockito::Server::new_async().await;
     let base_url = format!("{}/", server.url());
@@ -1052,11 +1053,9 @@ async fn test_year_directory_non_success_skipped_other_years_succeed() {
     let _good_year = server.mock("GET", "/?prefix=data%2F2025%2F").with_status(200).with_body(good_year_html).create_async().await;
 
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
-    let files = downloader.list_dump_files().await.expect("should still succeed despite one bad year");
-
-    // We should only see files from the working year — and we should see them all.
-    assert!(!files.is_empty(), "expected files from the working year");
-    assert!(files.iter().all(|f| f.name.contains("2025")), "should not have any 2026 files; got {:?}", files);
+    let err = downloader.list_dump_files().await.expect_err("a year that answers 500 must fail the listing, not hide the newest dump");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("HTTP 500") && msg.contains("year 2026 directory"), "the error must name the year and the status: {msg}");
 }
 
 #[tokio::test]
@@ -1129,47 +1128,16 @@ async fn test_download_metadata_persisted_incrementally_on_mid_batch_failure() {
     assert!(!reloaded.should_download(&completed).await.unwrap(), "a completed, persisted file must not be re-downloaded");
 }
 
-/// Collects formatted log output so a test can assert that a failure was actually reported.
-#[derive(Clone, Default)]
-struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl LogCapture {
-    fn contents(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
-    }
-}
-
-impl std::io::Write for LogCapture {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
-    type Writer = LogCapture;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
 #[tokio::test]
-async fn test_year_body_read_failure_is_logged() {
+async fn test_year_body_read_failure_fails_the_listing() {
     // Regression: the year-page body read was the one traceless failure
     // arm in scrape_file_list_from_discogs — `if let Ok(year_html)` with no else. A body that
     // fails post-headers (proxy reset / truncation) dropped the whole year's listing, so the
     // newest dump became invisible while the run still reported success with nothing logged.
+    // Logging it was not enough either: the older year then supplied an older dump (F1). The
+    // listing now fails with an error that names the year.
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-
-    let capture = LogCapture::default();
-    let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_writer(capture.clone()).finish();
-    let _log_guard = tracing::subscriber::set_default(subscriber);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1223,11 +1191,9 @@ async fn test_year_body_read_failure_is_logged() {
     let base_url = format!("http://{}/", addr);
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
 
-    let files = downloader.list_dump_files().await.expect("a lost year must not fail the whole listing");
-    assert!(files.iter().all(|f| f.name.contains("2025")), "only the readable year can contribute files; got {:?}", files);
-
-    let logs = capture.contents();
-    assert!(logs.contains("Failed to read year 2026 directory body"), "the lost year must be logged, not silently dropped; logs were:\n{logs}");
+    let err = downloader.list_dump_files().await.expect_err("a year whose body cannot be read must fail the listing");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("Failed to read the Discogs year 2026 directory"), "the error must name the lost year: {msg}");
 }
 
 #[tokio::test]
@@ -1416,4 +1382,15 @@ async fn test_unchanged_redownload_keeps_file_processed() {
     let all_files: Vec<String> = file_types.iter().map(|t| format!("discogs_20260101_{}.xml.gz", t)).collect();
     assert!(!marker.pending_files(&all_files).contains(&artists), "identical bytes must not force a reparse of an already-processed file");
     assert_eq!(marker.processing_phase.records_extracted, 500);
+}
+
+#[test]
+fn test_new_year_not_published_yet_only_in_january_of_that_year() {
+    let day = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+    assert!(new_year_not_published_yet("2027", day("2027-01-01")));
+    assert!(new_year_not_published_yet("2027", day("2027-01-31")));
+    assert!(!new_year_not_published_yet("2027", day("2027-02-01")), "by February the year's first dump is expected");
+    assert!(!new_year_not_published_yet("2027", day("2026-12-31")), "a year listed before it begins is not this case");
+    assert!(!new_year_not_published_yet("2026", day("2027-01-05")), "last year's page is never expected empty");
+    assert!(!new_year_not_published_yet("20x7", day("2027-01-05")));
 }

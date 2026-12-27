@@ -26,6 +26,52 @@ defaults to `groovemap-discogs`. `--force-reprocess` forces the startup run, whi
 local to this service. No MusicBrainz health endpoint, ordering rule, or shared lock
 participates in a run.
 
+## Never an older dump
+
+Consumers treat each `extraction_complete` as "this is the current dump" and purge the rows
+it did not carry. Publishing an older dump after a newer one would therefore delete everything
+the newer dump added. Two rules keep a check from doing that.
+
+**Every listing page must be read.** The listing check reads the index page and the pages of
+the two newest listed years. The check fails, and is retried with the backoff above, when any
+of those pages answers with an error status (a 404 too), cannot be fetched, has a body that
+cannot be read, or lists no dump file. There is one exception: the newest listed year's page
+may list nothing while the date (UTC) is in January of that year, because its first dump may
+not be uploaded yet; the December dump of the year before is then the newest one. A year that
+is not on the index page yet is simply not read. A month that is still being uploaded (fewer
+than its four data files and `CHECKSUM`) is passed over for the newest complete one, as before.
+
+**The version never goes back.** `DISCOGS_ROOT` keeps a high-water mark: the newest version a
+check ever started, not only completed. It is recorded in `.discogs_high_water.json` when a run
+commits to a version, before anything is downloaded, and retention never deletes that file. It
+is also derived from what is on disk (every `.extraction_status_<version>.json` name, every
+`discogs_<version>_<type>.xml.gz` file and every `.discogs_metadata.json` entry), so an install
+from before the file existed, or a marker in a format that no longer parses, still holds it.
+A check, restart or trigger (forced or not) that is offered an older version fails with
+`Refusing to process Discogs version ...` and publishes nothing. That happens when the newest
+version's year page is empty in January, or when its listing is short of a file for a while.
+It covers a first load that has not finished as well: until version N completes, every check
+retries N and never falls back to an older version. Each failed check is retried with backoff,
+and the newer version is resumed once it is listed again. A one-shot `--local-manifest` run goes
+through the same guard, so staging an older fixture into a data root that holds a newer dump
+needs the same explicit choice.
+
+To load an older version on purpose, for example because Discogs withdrew the newest dump,
+set `DISCOGS_RELOAD_VERSION=<YYYYMMDD>`. Every check then selects exactly that version from
+the listing (the check fails if it is not listed as a complete set). If that version already
+completed and its marker is still on disk, add `FORCE_REPROCESS=true` or trigger with
+`force_reprocess`. The high-water mark stays where it is. Remove the variable once the run is
+done, or every later check keeps selecting that version.
+
+**A version already done publishes nothing.** A check that finds the version completed in its
+state marker downloads nothing, hashes nothing and publishes nothing. It fetches only that
+version's small `CHECKSUM` file, to see if Discogs re-uploaded a file under the same version.
+If one file's published checksum differs from the checksum of the bytes it was processed from,
+that file alone is downloaded, verified and processed again, and the version's
+`extraction_complete` is sent once more with its original `started_at`. A `CHECKSUM` that
+cannot be read fails the check, because a re-upload cannot be ruled out. A marker from before
+checksums were recorded cannot be compared, and its version is skipped with a warning.
+
 ## Whole-file parsing
 
 The parser counts a dump as read only when the whole file was read. It fails the file,

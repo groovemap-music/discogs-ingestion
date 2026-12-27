@@ -53,6 +53,11 @@ pub struct ExtractorConfig {
     /// At least 1; the default 2 keeps the previous month for a rollback.
     #[serde(default = "default_keep_versions")]
     pub keep_versions: usize,
+    /// A Discogs version to process on purpose although a newer one was already started in
+    /// `DISCOGS_ROOT` (`DISCOGS_RELOAD_VERSION`, `YYYYMMDD`). Unset, a check never goes back to
+    /// an older version. Set, every check selects exactly this version from the listing.
+    #[serde(default)]
+    pub reload_version: Option<String>,
 }
 
 fn default_keep_versions() -> usize {
@@ -66,6 +71,17 @@ fn parse_keep_versions(raw: Option<&str>) -> Result<usize> {
     match raw.trim().parse::<i64>() {
         Ok(n) if n >= 1 => Ok(n as usize),
         _ => anyhow::bail!("DISCOGS_KEEP_VERSIONS must be a whole number of 1 or more, got {:?}", raw),
+    }
+}
+
+/// Parse `DISCOGS_RELOAD_VERSION`: unset or empty gives `None`, anything that is not a
+/// `YYYYMMDD` version is an error, so a typo cannot pick some other dump.
+fn parse_reload_version(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else { return Ok(None) };
+    if crate::discogs::high_water::is_valid_version(raw) {
+        Ok(Some(raw.to_string()))
+    } else {
+        anyhow::bail!("DISCOGS_RELOAD_VERSION must be a Discogs version in YYYYMMDD form, got {:?}", raw)
     }
 }
 
@@ -87,6 +103,7 @@ impl Default for ExtractorConfig {
             discogs_exchange_prefix: DEFAULT_EXCHANGE_PREFIX.to_string(),
             max_malformed_records: 0,
             keep_versions: default_keep_versions(),
+            reload_version: None,
         }
     }
 }
@@ -140,6 +157,7 @@ impl ExtractorConfig {
         let max_malformed_records = std::env::var("DISCOGS_MAX_MALFORMED_RECORDS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
 
         let keep_versions = parse_keep_versions(std::env::var("DISCOGS_KEEP_VERSIONS").ok().as_deref())?;
+        let reload_version = parse_reload_version(std::env::var("DISCOGS_RELOAD_VERSION").ok().as_deref())?;
 
         let health_port = std::env::var("HEALTH_PORT").unwrap_or_else(|_| "8000".to_string()).parse::<u16>().unwrap_or(8000);
         // An unparsable address falls back to loopback, the safe choice, not to every interface.
@@ -169,6 +187,7 @@ impl ExtractorConfig {
             discogs_exchange_prefix,
             max_malformed_records,
             keep_versions,
+            reload_version,
         })
     }
 }

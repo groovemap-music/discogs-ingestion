@@ -33,11 +33,16 @@ On startup the source loop chooses one of these actions:
 | Fresh run | Forced run, no marker, or an unreadable marker | Build a fresh marker and process every file. |
 | Reprocess | An interrupted or failed Discogs download before any file completed | Replace the loaded marker and process every file. |
 | Continue | Processing is pending, in progress, or failed; or a Discogs download was interrupted after some files completed | Skip completed files and process every other file from its beginning. |
-| Skip | The version summary is completed | Publish nothing and wait for the next check or trigger. |
+| Skip | The version summary is completed, and every file of the version's listing has a completed entry (compared by file name, not listing key) | Download, hash and publish nothing; wait for the next check or trigger. Only the version's `CHECKSUM` is fetched: a file whose published checksum differs from its `source_checksum` was re-uploaded, so the version reopens and that file alone is processed again. |
 
 Resume is file-granular. Periodic counts are operational checkpoints, not parser offsets;
 an `in_progress` file is republished from record one. See [Periodic state-marker
 checkpoints](state-marker-periodic-updates.md).
+
+A check never processes a version older than the newest one `DISCOGS_ROOT` ever started,
+recorded in `.discogs_high_water.json` and derived from the marker names on disk, whatever
+the markers say or whether retention deleted them. See [Never an older
+dump](extraction.md#never-an-older-dump).
 
 ## Source-byte provenance
 
