@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 
-use super::utf8::{Replacements, Utf8Sanitizer};
+use super::utf8::{READ_BUFFER, Replacements, Utf8Sanitizer};
 use crate::types::{DataMessage, DataType};
 
 /// How many malformed records [`XmlParser::parse_file`] names by position, and logs one by
@@ -365,21 +365,20 @@ impl XmlParser {
         self
     }
 
-    /// Send one finished record, or count it as dropped. `start..end` is where it lies in the
-    /// decompressed stream. Returns false when the receiver is gone.
+    /// Send one finished record, or count it as dropped. `start` is where it begins in the
+    /// decompressed stream, and `replaced` how many bytes of it were replaced. Returns false
+    /// when the receiver is gone.
     #[allow(clippy::too_many_arguments)]
     async fn finish_record(
         &self,
         record: Value,
         target_element: &str,
         start: u64,
-        end: u64,
+        replaced: u64,
         file_path: &Path,
-        replacements: &Replacements,
         tallies: &mut RecordTallies,
         record_count: &mut u64,
     ) -> Result<bool> {
-        let replaced = replacements.take_before(start, end);
         let Value::Object(mut obj) = record else {
             if tallies.empty.note(start) && self.report {
                 warn!(
@@ -480,6 +479,11 @@ impl XmlParser {
     /// The one early `Ok` is a dropped receiver: a downstream stage stopped, and that
     /// stage's own error is what fails the file.
     pub async fn parse_file(&self, file_path: &Path) -> Result<ParseSummary> {
+        self.parse_file_tracking(file_path, Arc::new(Replacements::default())).await
+    }
+
+    /// [`Self::parse_file`], recording replacements in `replacements` (for tests of its bound).
+    async fn parse_file_tracking(&self, file_path: &Path, replacements: Arc<Replacements>) -> Result<ParseSummary> {
         // `file_path` comes from operator-controlled config (CLI/config file), not HTTP input.
         let file = File::open(file_path).context(format!("Failed to open file: {:?}", file_path))?; // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path
 
@@ -497,9 +501,8 @@ impl XmlParser {
         // after an encoding error. Clean the decompressed stream first so malformed source
         // bytes remain visible as U+FFFD without buffering multi-GB dumps in memory, and
         // learn where each replacement landed, to count the records it damaged.
-        let replacements = Arc::new(Replacements::default());
         let utf8_reader = Utf8Sanitizer::new(decoder, replacements.clone());
-        let buf_reader = BufReader::new(utf8_reader);
+        let buf_reader = BufReader::with_capacity(READ_BUFFER, utf8_reader);
 
         let mut reader = Reader::from_reader(buf_reader);
 
@@ -539,8 +542,10 @@ impl XmlParser {
         let mut malformed = MalformedRecords::new(file_path, target_element, self.report);
         let mut tallies = RecordTallies::default();
         let mut last_error_position = u64::MAX;
-        // Where the record being read starts in the decompressed stream.
+        // Where the record being read starts in the decompressed stream, and how many of its
+        // bytes were replaced so far.
         let mut record_start = 0u64;
+        let mut record_replaced = 0u64;
 
         // Whole-document state: the dump's root element must open, with the name this
         // data type's dump uses, and close again before end of input.
@@ -549,6 +554,14 @@ impl XmlParser {
 
         loop {
             let event_start = reader.buffer_position();
+            // Take every replacement before this event, so the ones held stay bounded: inside a
+            // record they add to its count, outside one (between records, in a dropped or
+            // malformed one) they count for no record.
+            if in_target_element {
+                record_replaced += replacements.drain_before(record_start, event_start);
+            } else {
+                replacements.drain_before(event_start, event_start);
+            }
             let event = match reader.read_event_into(&mut buf) {
                 Ok(event) => event,
                 Err(quick_xml::Error::Io(e)) => {
@@ -627,6 +640,7 @@ impl XmlParser {
                         in_target_element = true;
                         element_stack.clear();
                         record_start = event_start;
+                        record_replaced = 0;
                     }
 
                     if in_target_element {
@@ -653,10 +667,9 @@ impl XmlParser {
 
                         // Send immediately since it's self-closing
                         let record = ElementContext::with_attributes(&e).into_value();
-                        let end = reader.buffer_position();
-                        let sent = self
-                            .finish_record(record, target_element, event_start, end, file_path, &replacements, &mut tallies, &mut record_count)
-                            .await?;
+                        let replaced = replacements.finish(event_start, reader.buffer_position());
+                        let sent =
+                            self.finish_record(record, target_element, event_start, replaced, file_path, &mut tallies, &mut record_count).await?;
                         if !sent {
                             return Ok(malformed.summary(record_count, tallies));
                         }
@@ -734,18 +747,10 @@ impl XmlParser {
 
                         if name == target_element && depth == 2 {
                             // End of record, send it
-                            let end = reader.buffer_position();
+                            let replaced = record_replaced + replacements.finish(record_start, reader.buffer_position());
+                            record_replaced = 0;
                             let sent = self
-                                .finish_record(
-                                    element_value,
-                                    target_element,
-                                    record_start,
-                                    end,
-                                    file_path,
-                                    &replacements,
-                                    &mut tallies,
-                                    &mut record_count,
-                                )
+                                .finish_record(element_value, target_element, record_start, replaced, file_path, &mut tallies, &mut record_count)
                                 .await?;
                             if !sent {
                                 return Ok(malformed.summary(record_count, tallies));

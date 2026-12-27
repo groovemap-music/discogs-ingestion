@@ -118,10 +118,11 @@ it goes, so `/health` keeps answering.
 
 **What the check adds.** Measured on an Apple M1 Pro with a release build, on a generated
 releases dump of 120,000 records (356 MB of XML, 74 MB gzip, no real data): the check took
-3.7 s, about 95 MB of XML per second or 32,000 releases per second; gzip alone took 0.5 s of
-that. For a full releases dump, take its decompressed size: at roughly 80 GB of XML
+3.7 to 3.8 s, about 94 MB of XML per second or 32,000 releases per second; gzip alone took
+0.5 s of that. Re-measured after the replacement tracking below was bounded: unchanged
+within noise. For a full releases dump, take its decompressed size: at roughly 80 GB of XML
 (about 11 GB gzip and some 18 million releases, figures from memory and unverified) the
-check adds about 14 minutes (80,000 MB at 95 MB/s), or about 9 minutes going by record
+check adds about 14 minutes (80,000 MB at 94 MB/s), or about 9 minutes going by record
 count. The other three dumps are a few hundred MB of gzip each and add seconds to a minute
 or two. A slower host takes longer in proportion. To repeat the measurement, time
 `XmlParser::checker` over a generated dump with `cargo build --release`.
@@ -198,6 +199,10 @@ Three more kinds of record are counted, logged and reported apart from malformed
 - **Records with replaced bytes**: a record whose text held bytes that are not valid UTF-8.
   They are replaced by U+FFFD and the record **is published**: a damaged character in a
   text field is not a lost record. A U+FFFD that is in the dump itself is not counted.
+  Where each replacement landed is tracked in runs that never cross a `<`, drained at every
+  parser event, so a long damaged stretch costs bounded memory (at most 131,072 runs, about
+  3 MiB; one damaged text node is one run), and damage in a dropped record or between
+  records is never credited to the next record.
 
 The first five of each kind are logged at `warning` with their decompressed byte position,
 and a `warning` summary gives the counts. They are reported in the state marker per file as

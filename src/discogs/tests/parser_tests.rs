@@ -1049,3 +1049,70 @@ async fn failures_decided_by_the_bytes_are_file_defects_and_others_are_not() {
         .unwrap_err();
     assert!(!is_file_defect(&err), "a file that cannot be opened is not a defect of its bytes: {err:#}");
 }
+
+// ── The replacement tracker stays bounded and credits each record once ──
+
+use super::super::utf8::{MAX_LOOKAHEAD_RUNS, MAX_PENDING_RUNS};
+
+async fn check_tracking(raw: &[u8]) -> (ParseSummary, Arc<Replacements>) {
+    let temp_file = gzip_bytes_to_temp(raw);
+    let replacements = Arc::new(Replacements::default());
+    let summary = XmlParser::checker(DataType::Artists, None).parse_file_tracking(temp_file.path(), replacements.clone()).await.unwrap();
+    (summary, replacements)
+}
+
+/// A long damaged stretch inside a malformed record that never finishes cleanly, with many
+/// events in it: before, its replacements were only taken off when a record finished, so they
+/// piled up for the whole stretch (8 bytes each). Now each event drains them.
+#[tokio::test]
+async fn a_long_damaged_stretch_outside_any_finished_record_stays_under_the_cap() {
+    let stretch = 300_000;
+    let mut raw = b"<artists>\n<artist><id>1</id><name>ok</name></artist>\n<artist><id>2</id><name>".to_vec();
+    for _ in 0..stretch {
+        raw.extend_from_slice(b"\xff<i/>");
+    }
+    raw.extend_from_slice(b"</nome></artist>\n<artist><id>3</id><name>clean</name></artist>\n</artists>");
+    let (summary, replacements) = check_tracking(&raw).await;
+    assert_eq!(replacements.total(), stretch);
+    assert!(
+        replacements.max_pending_runs() < MAX_LOOKAHEAD_RUNS as u64 && MAX_LOOKAHEAD_RUNS < MAX_PENDING_RUNS,
+        "held {} runs at once, more than the lookahead can hold ({MAX_LOOKAHEAD_RUNS})",
+        replacements.max_pending_runs()
+    );
+    assert_eq!((summary.records, summary.malformed_records), (2, 1));
+    assert_eq!(summary.records_with_replaced_bytes, 0, "damage in the dropped record is credited to no record, not to the next one");
+}
+
+/// Invalid bytes all through one huge text node: one event, nothing to drain at in between.
+#[tokio::test]
+async fn a_long_damaged_stretch_inside_one_text_node_stays_under_the_cap() {
+    let stretch = 1_000_000;
+    let mut raw = b"<artists>\n<artist><id>1</id><name>".to_vec();
+    for _ in 0..stretch {
+        raw.extend_from_slice(b"a\xff");
+    }
+    raw.extend_from_slice(b"</name></artist>\n<artist><id>2</id><name>clean</name></artist>\n</artists>");
+    let (summary, replacements) = check_tracking(&raw).await;
+    assert_eq!(replacements.total(), stretch);
+    assert!(replacements.max_pending_runs() <= 2, "a text node with no `<` is one run: held {}", replacements.max_pending_runs());
+    assert_eq!(summary.records, 2);
+    assert_eq!(summary.records_with_replaced_bytes, 1, "only the damaged record counts");
+    assert_eq!(summary.first_replaced_positions.len(), 1);
+}
+
+/// A record damaged in many places, across many events, counts once; a clean record after a
+/// damaged gap between records counts not at all.
+#[tokio::test]
+async fn a_record_damaged_across_many_events_counts_once() {
+    let mut raw = b"<artists>\n<artist><id>1</id>".to_vec();
+    for i in 0..5000 {
+        raw.extend_from_slice(format!("<f{i}>x").as_bytes());
+        raw.push(0xff);
+        raw.extend_from_slice(format!("</f{i}>").as_bytes());
+    }
+    raw.extend_from_slice(b"</artist>\n\xff\xff\n<artist><id>2</id><name>clean</name></artist>\n<artist id=\"3\" name=\"caf\xe9\"/>\n</artists>");
+    let (summary, replacements) = check_tracking(&raw).await;
+    assert_eq!(replacements.total(), 5003);
+    assert_eq!(summary.records, 3);
+    assert_eq!(summary.records_with_replaced_bytes, 2, "record 1 once, record 3 (self-closing) once, record 2 never");
+}
