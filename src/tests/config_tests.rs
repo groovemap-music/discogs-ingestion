@@ -275,3 +275,26 @@ fn test_keep_versions_from_env_is_validated() {
     unsafe { env::remove_var("DISCOGS_KEEP_VERSIONS") };
     assert_eq!(ExtractorConfig::from_env().unwrap().keep_versions, 2);
 }
+
+#[test]
+fn test_parse_reload_version() {
+    assert_eq!(parse_reload_version(None).unwrap(), None);
+    assert_eq!(parse_reload_version(Some("  ")).unwrap(), None);
+    assert_eq!(parse_reload_version(Some(" 20261201 ")).unwrap().as_deref(), Some("20261201"));
+    for bad in ["2026-12-01", "202612", "latest", "../20261201"] {
+        let err = parse_reload_version(Some(bad)).unwrap_err().to_string();
+        assert!(err.contains("DISCOGS_RELOAD_VERSION"), "{bad}: {err}");
+    }
+}
+
+#[test]
+#[serial]
+fn test_reload_version_from_env_is_validated() {
+    assert_eq!(ExtractorConfig::default().reload_version, None);
+    unsafe { env::set_var("DISCOGS_RELOAD_VERSION", "december") };
+    assert!(ExtractorConfig::from_env().is_err());
+    unsafe { env::set_var("DISCOGS_RELOAD_VERSION", "20261201") };
+    assert_eq!(ExtractorConfig::from_env().unwrap().reload_version.as_deref(), Some("20261201"));
+    unsafe { env::remove_var("DISCOGS_RELOAD_VERSION") };
+    assert_eq!(ExtractorConfig::from_env().unwrap().reload_version, None);
+}

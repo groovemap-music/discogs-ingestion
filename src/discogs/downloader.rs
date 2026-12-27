@@ -39,6 +39,11 @@ pub struct Downloader {
     pub marker_path: Option<PathBuf>,
     cached_files: Option<Vec<S3FileInfo>>,
     client: PoliteClient,
+    /// The date the listing is judged against (see `new_year_not_published_yet`); `None` is
+    /// today in UTC. Tests set it to replay a given day.
+    today: Option<chrono::NaiveDate>,
+    /// `DISCOGS_RELOAD_VERSION`: select exactly this version instead of the newest one.
+    reload_version: Option<String>,
 }
 
 #[cfg_attr(feature = "test-support", mockall::automock)]
@@ -49,6 +54,17 @@ pub trait DataSource: Send + Sync {
     async fn download_discogs_data(&mut self) -> Result<Vec<String>>;
     fn set_state_marker(&mut self, state_marker: StateMarker, marker_path: PathBuf);
     fn take_state_marker(&mut self) -> Option<StateMarker>;
+
+    /// The checksums the source publishes for `data_files` (chosen from `available` by
+    /// [`DataSource::get_latest_monthly_files`]), keyed by file name, or `None` for a source
+    /// that publishes none.
+    ///
+    /// A run asks for them when the version is already complete, to tell whether a file was
+    /// re-uploaded under the same version since it was processed, without hashing anything
+    /// on disk. An error fails the check: an unreadable CHECKSUM cannot rule a re-upload out.
+    async fn published_checksums(&mut self, _available: &[S3FileInfo], _data_files: &[S3FileInfo]) -> Result<Option<HashMap<String, String>>> {
+        Ok(None)
+    }
 
     /// The record count the input's manifest declares for `file_name`, when it declares one.
     ///
@@ -70,7 +86,31 @@ impl Downloader {
         let metadata = load_metadata(&output_directory)?;
         let client = PoliteClient::new(Self::polite_config())?;
 
-        Ok(Self { output_directory, metadata, base_url, state_marker: None, marker_path: None, cached_files: None, client })
+        Ok(Self {
+            output_directory,
+            metadata,
+            base_url,
+            state_marker: None,
+            marker_path: None,
+            cached_files: None,
+            client,
+            today: None,
+            reload_version: None,
+        })
+    }
+
+    /// Select exactly `version` from the listing instead of the newest complete version
+    /// (`DISCOGS_RELOAD_VERSION`). `None` keeps the default.
+    pub fn with_reload_version(mut self, version: Option<String>) -> Self {
+        self.reload_version = version;
+        self
+    }
+
+    /// Judge the listing as of `today` instead of the current UTC date (for tests).
+    #[doc(hidden)]
+    pub fn with_today(mut self, today: chrono::NaiveDate) -> Self {
+        self.today = Some(today);
+        self
     }
 
     /// Polite-client tuning for `data.discogs.com`. Tests override `min_gap`
@@ -300,87 +340,86 @@ impl Downloader {
         // Pattern matches: ?download=data%2F2026%2Fdiscogs_20260101_artists.xml.gz
         let file_pattern = Regex::new(r#"\?download=data%2F\d{4}%2F(discogs_(\d{8})_[^"]+)"#).context("Failed to compile file regex")?;
 
-        // Per-year outcome accounting. Without it there is no baseline against which the
-        // final version count can be judged, so a year silently contributing nothing is
-        // indistinguishable from a year that genuinely has nothing.
-        let mut years_checked = 0usize;
+        // Every listed year page this check reads must be readable and must list dump files.
+        // A page that is skipped instead (an HTTP 500, a timeout that outlasts the polite
+        // client's retries, a body cut short, a 200 error page) hides the newest dump, and
+        // the version picked from what is left is an older one: publishing it would tell
+        // consumers to purge everything the newer dump added. So such a page fails the check,
+        // which the periodic loop retries with backoff.
+        //
+        // The one page allowed to list nothing is the newest listed year in January of that
+        // year: the year's directory can appear before its first dump is uploaded, and then
+        // the previous year's December dump is still the newest one. A year that is simply not
+        // listed yet needs no exception: the two newest listed years are read.
+        let today = self.today.unwrap_or_else(|| Utc::now().date_naive());
         let mut years_contributing = 0usize;
+        let years_checked: Vec<&String> = years.iter().take(2).collect();
 
-        for year in years.iter().take(2) {
+        for (index, year) in years_checked.iter().enumerate() {
             let year_url = format!("{}?prefix=data%2F{}%2F", self.base_url, year);
-            years_checked += 1;
 
-            match self.client.get(&year_url).await {
-                Ok(year_response) if year_response.status().is_success() => {
-                    // A body read can fail independently of the response (connection reset or
-                    // truncation after headers), and PoliteClient never retries body reads.
-                    // Dropping the year silently here was the one traceless failure arm in this
-                    // function — the newest dump would vanish with nothing in the logs.
-                    let year_html = match year_response.text().await {
-                        Ok(html) => html,
-                        Err(e) => {
-                            warn!("⚠️ Failed to read year {} directory body: {:#}", year, e);
-                            continue;
-                        }
-                    };
+            let year_response = self.client.get(&year_url).await.with_context(|| {
+                format!("Failed to fetch the Discogs year {year} directory; a year that cannot be read could hide the newest dump")
+            })?;
+            if !year_response.status().is_success() {
+                return Err(anyhow::anyhow!(
+                    "Discogs returned HTTP {} for the year {} directory; a year that cannot be read could hide the newest dump",
+                    year_response.status(),
+                    year
+                ));
+            }
+            // A body read can fail independently of the response (connection reset or
+            // truncation after headers), and PoliteClient never retries body reads.
+            let year_html = year_response.text().await.with_context(|| {
+                format!("Failed to read the Discogs year {year} directory; a year that cannot be read could hide the newest dump")
+            })?;
 
-                    {
-                        let mut file_count = 0;
-                        for cap in file_pattern.captures_iter(&year_html) {
-                            if let (Some(filename_match), Some(version_match)) = (cap.get(1), cap.get(2)) {
-                                let filename = filename_match.as_str();
-                                let version_id = version_match.as_str();
+            let mut file_count = 0;
+            for cap in file_pattern.captures_iter(&year_html) {
+                if let (Some(filename_match), Some(version_match)) = (cap.get(1), cap.get(2)) {
+                    let filename = filename_match.as_str();
+                    let version_id = version_match.as_str();
 
-                                // URL decode the filename
-                                let decoded_filename = urlencoding::decode(filename).context("Failed to URL decode filename")?.to_string();
+                    // URL decode the filename
+                    let decoded_filename = urlencoding::decode(filename).context("Failed to URL decode filename")?.to_string();
 
-                                // Construct full S3 key
-                                let s3_key = format!("data/{}/{}", year, decoded_filename);
+                    // Construct full S3 key
+                    let s3_key = format!("data/{}/{}", year, decoded_filename);
 
-                                ids.entry(version_id.to_string()).or_default().push(S3FileInfo { name: s3_key, size: 0 });
+                    ids.entry(version_id.to_string()).or_default().push(S3FileInfo { name: s3_key, size: 0 });
 
-                                file_count += 1;
-                            }
-                        }
-
-                        if file_count > 0 {
-                            info!("📋 Found {} files in year {} directory", file_count, year);
-                            years_contributing += 1;
-                        } else {
-                            // A readable page that matches nothing is the other silent path:
-                            // a Discogs markup change would drop years just as invisibly, and
-                            // unlike a transport error it would not self-heal on the next check.
-                            warn!(
-                                "⚠️ No dump files matched in the year {} directory ({} bytes of HTML) — the Discogs listing markup may have changed",
-                                year,
-                                year_html.len()
-                            );
-                        }
-                    }
-                }
-                Ok(year_response) => {
-                    warn!("⚠️ Discogs returned HTTP {} for year {} directory", year_response.status(), year);
-                    continue;
-                }
-                Err(e) => {
-                    warn!("⚠️ Failed to fetch year {} directory: {:#}", year, e);
-                    continue;
+                    file_count += 1;
                 }
             }
+
+            if file_count > 0 {
+                info!("📋 Found {} files in year {} directory", file_count, year);
+                years_contributing += 1;
+                continue;
+            }
+
+            if index == 0 && new_year_not_published_yet(year, today) {
+                info!("📅 The year {} directory lists no dump files yet ({} is in January); the newest dump is in the year before", year, today);
+                continue;
+            }
+
+            // A readable page that matches nothing: a Discogs markup change, or an error page
+            // served with HTTP 200. Either way the files it should list are unknown.
+            return Err(anyhow::anyhow!(
+                "No dump files matched in the Discogs year {} directory ({} bytes of HTML); the listing markup may have changed or the page is an error page",
+                year,
+                year_html.len()
+            ));
         }
 
         if ids.is_empty() {
             return Err(anyhow::anyhow!(
                 "No files found on Discogs website (none of the {} recent year directories contributed files)",
-                years_checked
+                years_checked.len()
             ));
         }
 
-        if years_contributing < years_checked {
-            warn!("⚠️ Only {}/{} recent year directories contributed files — the newest dump may be missing", years_contributing, years_checked);
-        }
-
-        info!("📊 Found {} unique versions from website ({}/{} year directories contributed)", ids.len(), years_contributing, years_checked);
+        info!("📊 Found {} unique versions from website ({}/{} year directories contributed)", ids.len(), years_contributing, years_checked.len());
 
         Ok(ids)
     }
@@ -424,9 +463,25 @@ impl Downloader {
 
         info!("Found {} unique version IDs", ids.len());
 
-        // Get the most recent version (sorted in reverse order)
+        // Get the most recent version (sorted in reverse order), or only the version an
+        // operator asked to reload.
         let mut sorted_ids: Vec<_> = ids.keys().collect();
         sorted_ids.sort_by(|a, b| b.cmp(a));
+        if let Some(reload) = &self.reload_version {
+            match ids.get(reload) {
+                Some(files_for_id) if files_for_id.len() == 5 => {
+                    warn!("⚠️ DISCOGS_RELOAD_VERSION={} selects that version instead of the newest one listed", reload);
+                    sorted_ids.retain(|id| *id == reload);
+                }
+                found => {
+                    return Err(anyhow::anyhow!(
+                        "DISCOGS_RELOAD_VERSION={} is not a complete dump set in the Discogs listing ({} of 5 files listed)",
+                        reload,
+                        found.map_or(0, Vec::len)
+                    ));
+                }
+            }
+        }
 
         for id in sorted_ids {
             let files_for_id = ids.get(id).unwrap();
@@ -857,6 +912,13 @@ fn extract_month_from_filename(filename: &str) -> String {
     Utc::now().format("%Y%m").to_string()
 }
 
+/// Whether an empty listing page for `year` is the normal state of early January: `today` is in
+/// January of that very year, so its first dump may not be uploaded yet.
+fn new_year_not_published_yet(year: &str, today: chrono::NaiveDate) -> bool {
+    use chrono::Datelike;
+    year.parse::<i32>().is_ok_and(|year| today.year() == year && today.month() == 1)
+}
+
 #[async_trait]
 impl DataSource for Downloader {
     async fn list_dump_files(&mut self) -> Result<Vec<S3FileInfo>> {
@@ -878,6 +940,12 @@ impl DataSource for Downloader {
 
     fn take_state_marker(&mut self) -> Option<StateMarker> {
         self.state_marker.take()
+    }
+
+    async fn published_checksums(&mut self, available: &[S3FileInfo], data_files: &[S3FileInfo]) -> Result<Option<HashMap<String, String>>> {
+        let Some(first) = data_files.first() else { return Ok(None) };
+        let month = extract_month_from_filename(std::path::Path::new(&first.name).file_name().and_then(|n| n.to_str()).unwrap_or(&first.name));
+        self.require_published_checksums(available, data_files, &month).await.map(Some)
     }
 }
 

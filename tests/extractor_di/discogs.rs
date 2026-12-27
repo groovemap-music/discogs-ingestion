@@ -39,6 +39,7 @@ fn test_config(root: &std::path::Path) -> ExtractorConfig {
         discogs_exchange_prefix: "groovemap-discogs".to_string(),
         max_malformed_records: 0,
         keep_versions: 2,
+        reload_version: None,
     }
 }
 
@@ -360,6 +361,9 @@ async fn test_process_discogs_data_skip_when_already_complete() {
             S3FileInfo { name: "discogs_20260101_releases.xml.gz".to_string(), size: 1000 },
         ])
     });
+    // A completed version asks the source for its published checksums once, to rule out a
+    // re-upload; a source that publishes none is taken at its marker.
+    mock_dl.expect_published_checksums().times(1).returning(|_, _| Ok(None));
 
     let mock_mq = MockMessagePublisher::new();
     let factory = Arc::new(MockMqFactory { publisher: Arc::new(mock_mq) });

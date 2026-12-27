@@ -5,6 +5,7 @@
 
 pub mod companies;
 pub mod downloader;
+pub mod high_water;
 pub mod identifiers;
 pub mod local_manifest;
 pub mod media;
@@ -95,6 +96,18 @@ pub async fn process_discogs_data(
 
     info!("📋 Detected Discogs data version: {}", version);
 
+    // Never go back to an older dump. The source offers an older version than one already
+    // started when the newest version's listing is briefly unreadable or short of files;
+    // processing it would publish that older dump as the current one, and its
+    // extraction_complete would make consumers purge everything the newer dump added. The
+    // check fails instead, so the loop retries it with backoff and resumes the newer version
+    // once it is listed again. Only an explicit DISCOGS_RELOAD_VERSION goes back on purpose.
+    if let Err(e) = refuse_older_version(&config, &version).await {
+        error!("❌ {:#}", e);
+        state.write().await.extraction_status = ExtractionStatus::Failed;
+        return Err(e);
+    }
+
     // Load or create state marker
     let marker_path = StateMarker::file_path(&config.discogs_root, &version);
     let mut state_marker = if force_reprocess {
@@ -111,14 +124,38 @@ pub async fn process_discogs_data(
     // the same version that the marker has not completed (one-shot manifest runs for the four
     // types share one data directory and one version), reopen the marker and process just that
     // file instead of skipping the whole version. A true re-run of processed files still skips.
+    //
+    // The marker keys files by base name, while a listing names them by their full key
+    // (`data/2026/discogs_...`), so the comparison is on base names: comparing the full keys
+    // made every completed version look unprocessed, and every restart and check hashed all
+    // four dumps again and re-sent extraction_complete.
     let decision = if decision == ProcessingDecision::Skip {
-        let candidates: Vec<String> = latest_files.iter().map(|f| f.name.clone()).filter(|name| !name.contains("CHECKSUM")).collect();
+        let candidates: Vec<String> = latest_files.iter().map(|f| base_name(&f.name).to_string()).filter(|name| !name.contains("CHECKSUM")).collect();
         if state_marker.has_unprocessed_file(&candidates) {
             info!("🔄 Version {} is complete for its earlier files but has unprocessed input, will process it", version);
             state_marker.reopen_for_new_files();
             ProcessingDecision::Continue
         } else {
-            decision
+            // Discogs can re-upload a file under the same version. Its published checksum then
+            // differs from the one of the bytes this version was processed from, and only then
+            // is the version reopened: the download pass re-downloads that file, which drops
+            // its processed status, and the file is processed and announced again. Nothing on
+            // disk is hashed to find out, only the small CHECKSUM file is fetched.
+            let published = downloader.published_checksums(&available_files, &latest_files).await.with_context(|| {
+                format!("Version {version} is complete, but its published CHECKSUM could not be read to rule out a re-uploaded file")
+            })?;
+            let reuploaded = published.map(|published| reuploaded_files(&state_marker, &published, &candidates)).unwrap_or_default();
+            if reuploaded.is_empty() {
+                decision
+            } else {
+                warn!(
+                    "⚠️ Version {} was re-uploaded since it was processed ({}), will process the changed files again",
+                    version,
+                    reuploaded.join(", ")
+                );
+                state_marker.reopen_for_new_files();
+                ProcessingDecision::Continue
+            }
         }
     } else {
         decision
@@ -480,6 +517,53 @@ fn log_run_summary(success: bool, shutdown_requested: bool, failed_files: &[Stri
             records
         );
     }
+}
+
+/// The file name part of a listing key such as `data/2026/discogs_20260101_artists.xml.gz`.
+fn base_name(name: &str) -> &str {
+    Path::new(name).file_name().and_then(|n| n.to_str()).unwrap_or(name)
+}
+
+/// Fail when `version` is older than the newest version `DISCOGS_ROOT` ever started, unless it
+/// is the version `DISCOGS_RELOAD_VERSION` names. Otherwise record `version` as started, so the
+/// mark holds even after retention deletes every file that names it.
+async fn refuse_older_version(config: &ExtractorConfig, version: &str) -> Result<()> {
+    if let Some(newest) = high_water::newest_started(&config.discogs_root).await?
+        && version < newest.as_str()
+    {
+        if config.reload_version.as_deref() == Some(version) {
+            warn!("⚠️ Reloading Discogs version {} on purpose (DISCOGS_RELOAD_VERSION), although version {} was already started", version, newest);
+        } else {
+            anyhow::bail!(
+                "Refusing to process Discogs version {version}: version {newest} was already started in {}, and publishing an older dump \
+                 would replace the newer one downstream. The listing probably lacks version {newest} for now; the check is retried. \
+                 To reload {version} on purpose, set DISCOGS_RELOAD_VERSION={version}",
+                config.discogs_root.display()
+            );
+        }
+    }
+    high_water::record_started(&config.discogs_root, version).await
+}
+
+/// The files among `files` whose published checksum differs from the checksum of the bytes the
+/// marker processed them from. A file with no recorded checksum (a marker older than the
+/// provenance fields) cannot be compared and is not counted.
+fn reuploaded_files(marker: &StateMarker, published: &HashMap<String, String>, files: &[String]) -> Vec<String> {
+    let mut changed = Vec::new();
+    for file in files {
+        let processed_from = marker
+            .processing_phase
+            .progress_by_file
+            .get(file)
+            .and_then(|status| status.source_checksum.clone())
+            .or_else(|| marker.download_phase.downloads_by_file.get(file).and_then(|status| status.checksum.clone()));
+        match (processed_from, published.get(file)) {
+            (Some(processed), Some(published)) if !processed.eq_ignore_ascii_case(published) => changed.push(file.clone()),
+            (None, Some(_)) => warn!("⚠️ No checksum is recorded for {} in the state marker, so a re-upload of it cannot be detected", file),
+            _ => {}
+        }
+    }
+    changed
 }
 
 /// Delete dump versions older than the newest `DISCOGS_KEEP_VERSIONS` complete ones. A failure
@@ -988,7 +1072,7 @@ pub async fn run_extraction_loop(
     }
 
     // Process initial data
-    let mut downloader = Downloader::new(config.discogs_root.clone()).await?;
+    let mut downloader = Downloader::new(config.discogs_root.clone()).await?.with_reload_version(config.reload_version.clone());
     let success = process_discogs_data(
         config.clone(),
         state.clone(),
@@ -1018,7 +1102,10 @@ pub async fn run_extraction_loop(
                 // A downloader that cannot be built fails the check like any other error: the
                 // loop marks the status Failed and schedules a retry. For a trigger this matters
                 // twice over, because wait_for_trigger has already consumed the request.
-                let mut downloader = Downloader::new(config.discogs_root.clone()).await.context("Failed to create downloader")?;
+                let mut downloader = Downloader::new(config.discogs_root.clone())
+                    .await
+                    .context("Failed to create downloader")?
+                    .with_reload_version(config.reload_version.clone());
                 process_discogs_data(config, state, shutdown, shutdown_flag, force, &mut downloader, mq_factory, compiled_rules).await
             }
         }
@@ -1138,3 +1225,7 @@ pub(crate) async fn periodic_check_loop<F, Fut>(
 #[cfg(test)]
 #[path = "discogs_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/version_guard_tests.rs"]
+mod version_guard_tests;

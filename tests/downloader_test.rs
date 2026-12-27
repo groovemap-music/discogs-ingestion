@@ -476,18 +476,19 @@ async fn test_list_dump_files_scraping_with_valid_data() {
     </body></html>"#;
     let _year_mock = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year_html).create_async().await;
 
-    // 2025 year page — empty (no files)
-    let _year2025_mock = server
-        .mock("GET", "/?prefix=data%2F2025%2F")
-        .with_status(200)
-        .with_body("<html><body>No files</body></html>")
-        .create_async()
-        .await;
+    // 2025 year page: the December dump. An older year page that lists nothing fails the
+    // listing (see test_list_dump_files_no_files_found), so it carries a set too.
+    let year2025_html: String = ["artists.xml.gz", "labels.xml.gz", "masters.xml.gz", "releases.xml.gz", "CHECKSUM.txt"]
+        .iter()
+        .map(|t| format!(r#"<a href="?download=data%2F2025%2Fdiscogs_20251201_{t}">x</a>"#))
+        .collect();
+    let _year2025_mock = server.mock("GET", "/?prefix=data%2F2025%2F").with_status(200).with_body(year2025_html).create_async().await;
 
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), base_url).await.unwrap();
     let files = downloader.list_dump_files().await.unwrap();
 
-    assert_eq!(files.len(), 5, "Should find 5 files (4 data + 1 checksum)");
+    assert_eq!(files.len(), 10, "Should find 5 files (4 data + 1 checksum) in each of the two years");
+    assert_eq!(files.iter().filter(|f| f.name.starts_with("data/2026/discogs_20260101_")).count(), 5);
     assert!(files.iter().any(|f| f.name.contains("artists")));
     assert!(files.iter().any(|f| f.name.contains("labels")));
     assert!(files.iter().any(|f| f.name.contains("masters")));
@@ -521,7 +522,7 @@ async fn test_list_dump_files_no_files_found() {
 
     assert!(result.is_err(), "Should return error when no files found");
     let err_msg = format!("{}", result.err().unwrap());
-    assert!(err_msg.contains("No files found"), "Error should mention no files: {}", err_msg);
+    assert!(err_msg.contains("No dump files matched in the Discogs year 2026 directory"), "Error should name the empty year: {}", err_msg);
 }
 
 #[tokio::test]
@@ -663,8 +664,8 @@ async fn test_download_discogs_data_with_mockito() {
 // describe, NOT recorded from data.discogs.com (see tests/fixtures/discogs_listing/README.md).
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Serve the fixture listing (index + the 2026 page; 2025 is empty) and run the scraper plus
-/// version selection against it.
+/// Serve the fixture listing (index, the given 2026 page, and the 2025 page with its December
+/// dump) and run the scraper plus version selection against it.
 async fn select_from_fixture(year_page: &str) -> anyhow::Result<Vec<S3FileInfo>> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/discogs_listing");
     let index = std::fs::read_to_string(dir.join("index.html")).unwrap();
@@ -673,7 +674,8 @@ async fn select_from_fixture(year_page: &str) -> anyhow::Result<Vec<S3FileInfo>>
     let mut server = mockito::Server::new_async().await;
     let _m1 = server.mock("GET", "/").with_status(200).with_body(index).create_async().await;
     let _m2 = server.mock("GET", "/?prefix=data%2F2026%2F").with_status(200).with_body(year).create_async().await;
-    let _m3 = server.mock("GET", "/?prefix=data%2F2025%2F").with_status(200).with_body("<html></html>").create_async().await;
+    let older = std::fs::read_to_string(dir.join("year_2025_complete.html")).unwrap();
+    let _m3 = server.mock("GET", "/?prefix=data%2F2025%2F").with_status(200).with_body(older).create_async().await;
 
     let temp_dir = TempDir::new().unwrap();
     let mut downloader = Downloader::new_with_base_url(temp_dir.path().to_path_buf(), format!("{}/", server.url())).await.unwrap();
@@ -703,5 +705,7 @@ async fn test_listing_fixture_incomplete_newest_month_uses_older_complete_month(
 #[tokio::test]
 async fn test_listing_fixture_changed_markup_is_a_failure_not_success() {
     let err = select_from_fixture("year_2026_markup_changed.html").await.unwrap_err().to_string();
-    assert!(err.contains("No files found on Discogs website"), "zero parsed links must fail the run: {err}");
+    // The 2025 page still parses, but the 2026 page matching nothing must not let December
+    // pass for the newest dump.
+    assert!(err.contains("No dump files matched in the Discogs year 2026 directory"), "zero parsed links must fail the run: {err}");
 }

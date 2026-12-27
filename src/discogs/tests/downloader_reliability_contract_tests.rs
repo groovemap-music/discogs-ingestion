@@ -21,7 +21,17 @@ fn downloader_with_read_timeout(output: PathBuf, base_url: String, read_timeout:
     })
     .unwrap();
 
-    Downloader { output_directory: output, metadata: HashMap::new(), base_url, state_marker: None, marker_path: None, cached_files: None, client }
+    Downloader {
+        output_directory: output,
+        metadata: HashMap::new(),
+        base_url,
+        state_marker: None,
+        marker_path: None,
+        cached_files: None,
+        client,
+        today: None,
+        reload_version: None,
+    }
 }
 
 async fn read_request(socket: &mut TcpStream) -> String {

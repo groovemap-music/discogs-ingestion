@@ -153,6 +153,7 @@ fn test_config(root: &Path) -> ExtractorConfig {
         discogs_exchange_prefix: "groovemap-discogs".to_string(),
         max_malformed_records: 0,
         keep_versions: 2,
+        reload_version: None,
     }
 }
 

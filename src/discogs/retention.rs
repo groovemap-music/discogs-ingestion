@@ -8,6 +8,8 @@
 //! marker written as completed) [`prune_old_versions`] keeps the newest `keep` complete versions
 //! and deletes the rest. It only ever touches names the downloader itself produces, built from a
 //! validated version and the known data types, never a glob, and never anything outside the root.
+//! It never deletes the high-water mark ([`super::high_water`]), so deleting a version's marker
+//! does not make that version look new to a later check.
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;

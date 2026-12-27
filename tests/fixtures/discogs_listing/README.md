@@ -16,3 +16,4 @@ record the capture date here.
 - `year_2026_complete.html`: newest month complete (4 data files + CHECKSUM), plus an older month
 - `year_2026_newest_incomplete.html`: newest month missing `releases`, an older month complete
 - `year_2026_markup_changed.html`: the file links changed shape, so nothing matches
+- `year_2025_complete.html`: the year before, one complete month (December)
