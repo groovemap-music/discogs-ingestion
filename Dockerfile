@@ -1,7 +1,7 @@
 # Build stage. The tag's Rust version must equal rust-toolchain.toml's channel, so the shipped
 # binary comes from the compiler that `just check` ran on; scripts/check_image_toolchain.py
 # enforces it, and the RUN below verifies the compiler that the pinned digest actually carries.
-FROM rust:1.100.1-slim@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS builder
+FROM rust:1.100.1-slim@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS builder
 
 # Install build dependencies
 # hadolint ignore=DL3008
@@ -85,7 +85,7 @@ RUN --mount=type=cache,id=sccache-discogs-ingestion,target=/root/.cache/sccache 
     sccache --show-stats
 
 # Runtime stage
-FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 # Build arguments for configurable UID/GID (must match the compose `user:` override)
 ARG BUILD_DATE
