@@ -161,5 +161,11 @@ only by hand, as part of a deliberate re-vendor.
 4. Run `just check` (or at least `just contract-check`) to confirm the vendored copy and
    the source record agree.
 
+`source.json` also pins the media contract digest under `contracts`: the SHA-256 of design's
+`taxonomy/media/v1/contract.sha256`, which is vendored at
+`src/discogs/tests/fixtures/media/contract.sha256`. The media tests check that digest, and that
+the vendored fixtures are exactly the ones the manifest lists, with the listed bytes. Re-vendor
+the manifest, the fixtures and the pin together; no test counts the fixtures.
+
 Never write an absolute host path into `source.json` or any tracked file -- only the
 commit sha, the design-repo-relative path, and the digest.
