@@ -35,5 +35,14 @@
       "commit": "5e89a70f32973d0ad32da01c31695cf004d832f7",
       "sha256": "73677c6e577a9098136582539f5515814b8b73e4069a74fd6424d6b74e4553ac"
     }
+  ],
+  "contracts": [
+    {
+      "name": "media",
+      "source": "design",
+      "path": "taxonomy/media/v1/contract.sha256",
+      "commit": "36db27b72efa0685086f24a7561fff39b3710d28",
+      "sha256": "5b851c588d3c983e7a3aa3834b59de5067bc864de0a8dd6ab7fc82256a6a1f5e"
+    }
   ]
 }

@@ -16,12 +16,30 @@ use crate::discogs::media::{attach_media_block, map_discogs_formats};
 use crate::discogs::message_normalizer;
 use crate::types::{DataMessage, DataType};
 
-/// The vendored conformance suite: 19 pairs at the pinned design commit, of which the 12
-/// `discogs-*` ones exercise this producer. The seven non-Discogs pairs are carried
-/// unchanged so the vendored suite matches the pinned upstream set file for file; the
-/// producer that owns them maintains their mapper.
-const FIXTURE_TOTAL: usize = 19;
-const DISCOGS_FIXTURE_TOTAL: usize = 12;
+/// The vendored conformance suite is every fixture that design's `contract.sha256` lists,
+/// file for file. The manifest is vendored beside the fixtures and its own digest is pinned
+/// in `contracts/catalog-events/vocab/source.json`, so no test freezes a fixture count: a
+/// re-vendor replaces the manifest, the fixtures and the pin together. The non-Discogs pairs
+/// are carried unchanged; the producer that owns them maintains their mapper.
+const CONTRACT_MANIFEST: &str = include_str!("fixtures/media/contract.sha256");
+const SOURCE_RECORD: &str = include_str!("../../../contracts/catalog-events/vocab/source.json");
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// The `fixtures/<name>.json` lines of the vendored manifest as `(name, digest)`.
+fn manifest_fixtures() -> Vec<(String, String)> {
+    CONTRACT_MANIFEST
+        .lines()
+        .filter_map(|line| {
+            let (digest, path) = line.split_once("  ")?;
+            let name = path.strip_prefix("fixtures/")?;
+            Some((name.to_string(), digest.to_string()))
+        })
+        .collect()
+}
 
 fn fixture_directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/discogs/tests/fixtures/media")
@@ -50,14 +68,39 @@ fn map(formats: &Value) -> Value {
 
 // ── Conformance ─────────────────────────────────────────────────────
 
-/// Guard the vendored suite itself: a fixture silently lost or added would otherwise make
-/// the conformance test below vacuously weaker.
+/// The vendored manifest is the one the source record pins.
 #[test]
-fn test_vendored_fixture_suite_is_complete() {
-    let all = fixtures();
-    let discogs = all.iter().filter(|(_, fixture)| fixture["provider"] == json!("discogs")).count();
-    assert_eq!(all.len(), FIXTURE_TOTAL, "the vendored suite must match the pinned design commit file for file");
-    assert_eq!(discogs, DISCOGS_FIXTURE_TOTAL, "every discogs fixture must be present");
+fn test_contract_manifest_matches_the_pinned_digest() {
+    let record: Value = serde_json::from_str(SOURCE_RECORD).expect("the source record is valid JSON");
+    let pinned = record["contracts"]
+        .as_array()
+        .and_then(|contracts| contracts.iter().find(|contract| contract["name"] == json!("media")))
+        .expect("source.json pins the media contract digest");
+    assert_eq!(
+        pinned["sha256"],
+        json!(sha256_hex(CONTRACT_MANIFEST.as_bytes())),
+        "the vendored contract.sha256 differs from the digest pinned in source.json"
+    );
+}
+
+/// Guard the vendored suite itself: every fixture the manifest lists is present with the
+/// listed bytes, and no other fixture is carried. The count is never asserted, only that
+/// the list is not empty.
+#[test]
+fn test_vendored_fixture_suite_matches_the_contract_manifest() {
+    let listed = manifest_fixtures();
+    assert!(!listed.is_empty(), "the contract manifest lists no fixtures");
+    for (name, digest) in &listed {
+        let bytes = fs::read(fixture_directory().join(name)).unwrap_or_else(|error| panic!("{name} is listed but not vendored: {error}"));
+        assert_eq!(&sha256_hex(&bytes), digest, "{name} differs from the contract manifest");
+    }
+    let vendored: Vec<String> = fixtures().into_iter().map(|(name, _)| name).collect();
+    let expected: Vec<String> = {
+        let mut names: Vec<String> = listed.into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(vendored, expected, "the vendored fixtures must match the contract manifest file for file");
 }
 
 /// Every Discogs conformance pair: run the fixture's raw input through the mapper and demand
@@ -81,7 +124,9 @@ fn test_discogs_conformance_fixtures() {
         );
         checked += 1;
     }
-    assert_eq!(checked, DISCOGS_FIXTURE_TOTAL, "every discogs fixture must be exercised");
+    let discogs_listed = manifest_fixtures().iter().filter(|(name, _)| name.starts_with("discogs-")).count();
+    assert!(checked > 0, "no discogs fixture was exercised");
+    assert_eq!(checked, discogs_listed, "every discogs fixture the manifest lists must be exercised");
 }
 
 // ── Shape guarantees ────────────────────────────────────────────────
